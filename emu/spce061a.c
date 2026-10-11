@@ -323,10 +323,35 @@ static uint32_t src_step(const struct clock_sel *s, uint32_t fosc, uint32_t cpu_
     return (uint32_t)((((uint64_t)num << 20) * cpu_div) / fosc >> 4);
 }
 
+/* src_step() 只依赖 (源选择, fosc, cpu_div)，而这三者极少变（TimerA 在放音的
+ * 整段时间里都是同一个配置）。不缓存的话 spce_tick() 每条指令都要做 1~2 次
+ * **64 位除法**（实测这是 061 每步开销的大头：TimerA 一直开着）。这里按
+ * (fosc, div) 缓存整张表，配置一变就整表重算 —— 仍然是纯函数，语义不变。
+ * 缓存是全局的，但 src_step() 与具体实例无关，所以多实例共用同一张表也是对的。 */
+static uint32_t s_step_a[8], s_step_b[8], s_step_c[8];
+static uint32_t s_step_fosc, s_step_div;
+static int      s_step_valid;
+
+static void step_cache_sync(uint32_t fosc, uint32_t div)
+{
+    int i;
+    if (s_step_valid && s_step_fosc == fosc && s_step_div == div) return;
+    s_step_fosc = fosc;
+    s_step_div = div;
+    s_step_valid = 1;
+    for (i = 0; i < 8; i++) {
+        s_step_a[i] = src_step(&src_a[i], fosc, div);
+        s_step_b[i] = src_step(&src_b[i], fosc, div);
+        s_step_c[i] = src_step(&src_c[i], fosc, div);
+    }
+}
+
 void spce_tick(spce_t *m, uint32_t cycles)
 {
     uint32_t div = m->cpu_div ? m->cpu_div : 1;
     uint32_t step, ticks;
+
+    step_cache_sync(m->fosc, div);
 
     /* Timer A: source A AND source B.  Source A = 110 (constant 0) stops it;
      * source B = 110 is "constant 1" and simply passes source A through.  If
@@ -334,10 +359,9 @@ void spce_tick(spce_t *m, uint32_t cycles)
      * The 16-bit counter counts up from the preload value and overflows to
      * 0x10000 (guide section 6.1). */
     if ((m->timer_a_ctrl & 7u) != 6u) {
-        step = src_step(&src_a[m->timer_a_ctrl & 7u], m->fosc, div);
+        step = s_step_a[m->timer_a_ctrl & 7u];
         if (((m->timer_a_ctrl >> 3) & 7u) != 6u) {
-            uint32_t b = src_step(&src_b[(m->timer_a_ctrl >> 3) & 7u],
-                                  m->fosc, div);
+            uint32_t b = s_step_b[(m->timer_a_ctrl >> 3) & 7u];
             if (b && b < step)
                 step = b;
         }
@@ -371,7 +395,7 @@ void spce_tick(spce_t *m, uint32_t cycles)
 
     /* Timer B: single source C. */
     if ((m->timer_b_ctrl & 7u) != 6u) {
-        step = src_step(&src_c[m->timer_b_ctrl & 7u], m->fosc, div);
+        step = s_step_c[m->timer_b_ctrl & 7u];
         m->timer_frac_b += cycles * step;
         ticks = m->timer_frac_b >> 16;
         m->timer_frac_b &= 0xFFFFu;

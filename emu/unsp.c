@@ -73,6 +73,30 @@ void unsp_write(unsp_t *cpu, uint16_t addr, uint16_t value)
     /* ROM writes are ignored (no flash programming) */
 }
 
+/* ---- 热路径访存快路（2026-10-11，dynarec 之前的第一刀）----
+ * 内部 RAM（< 0x800）是绝大多数访存；原来的 unsp_read/unsp_write 是跨文件函数
+ * （每个操作数一次调用 + 4~6 个分支）。这里给本文件内的热路径加一层 inline：
+ * 命中内部 RAM 就直接取/存，其余情况（win 窗口 / I/O / ROM / 0xFFFF / 开着跟踪）
+ * 原样落回 unsp_read/unsp_write —— 语义、跟踪、断点行为都保持不变。
+ * Linux 主机工具仍走原来的非内联函数。 */
+static inline uint16_t rd_fast(unsp_t *cpu, uint16_t addr)
+{
+    if (!cpu->rd_trace && addr < 0x800u)
+        return cpu->ram[addr];
+    return unsp_read(cpu, addr);
+}
+static inline void wr_fast(unsp_t *cpu, uint16_t addr, uint16_t value)
+{
+    if (!cpu->wr_trace && addr < 0x800u) {
+        cpu->ram[addr] = value;
+        return;
+    }
+    unsp_write(cpu, addr, value);
+}
+/* 本文件内后续所有 unsp_read/unsp_write 都走快路（函数定义在上面，不受影响）*/
+#define unsp_read(cpu, addr)     rd_fast((cpu), (addr))
+#define unsp_write(cpu, addr, v) wr_fast((cpu), (addr), (v))
+
 static void push(unsp_t *cpu, uint16_t value, int reg)
 {
     unsp_write(cpu, cpu->r[reg], value);
@@ -203,6 +227,103 @@ static uint32_t do_muls(unsp_t *cpu, uint16_t op, int ss)
     return (uint32_t)(10 * n + 8);
 }
 
+/* ---- 控制转移语义块（解释器与 dynarec 共用同一份实现）-------------------
+ * 下面五个函数原来是 execute() 里的几个分支。emu/unsp_jit.c 的 x86-64 发射器
+ * 要把“调用/返回”这一整条语义（含中断记账、FR.SB 恢复）搬进发射出来的代码，
+ * 而 JIT 与解释器必须逐字节一致 —— 所以把这段挪出来当唯一实现，
+ * execute() 改成调用它们。语义一字未改（见改造计划 §35/§36）。 */
+uint32_t unsp_op_retf(unsp_t *cpu)
+{
+    cpu->r[R_SR] = pop(cpu, R_SP);
+    cpu->r[R_PC] = pop(cpu, R_SP);
+    /* An ISR may end with a plain RETF instead of RETI, but a RETF that
+     * only returns from a subroutine *inside* the ISR must not release the
+     * interrupt lock (see the comment in unsp.h; that leak let the
+     * level-triggered UART interrupt re-enter the handler and eat two
+     * stack words per received byte).  A level is released only once the
+     * stack is back at (or above) the value it had when that interrupt
+     * was taken. */
+    if (!cpu->int_active) {
+        /* Host-managed vectors: hosts that fire the peripheral interrupts
+         * themselves (e.g. emu\main_linux.c / main_stm32.c) keep the
+         * historical "a RETF ends the handler" behaviour so their output
+         * stays byte-identical.  Note the MS01 player no longer does this -
+         * it runs the real 061 firmware, which takes its own interrupts. */
+        cpu->in_fiq = cpu->in_irq = 0;
+        return 5;
+    }
+    while (cpu->int_depth &&
+           cpu->r[R_SP] >= cpu->int_sp[cpu->int_depth - 1]) {
+        cpu->sb = cpu->int_sb[cpu->int_depth - 1];   /* FR.SB back */
+        cpu->int_depth--;
+        if (cpu->int_is_fiq[cpu->int_depth])
+            cpu->fiq_depth--;
+        else if (cpu->irq_depth)
+            cpu->irq_depth--;
+    }
+    cpu->in_fiq = cpu->fiq_depth ? 1 : 0;
+    cpu->in_irq = cpu->irq_depth ? 1 : 0;
+    return 5;
+}
+
+uint32_t unsp_op_reti(unsp_t *cpu)
+{
+    cpu->r[R_SR] = pop(cpu, R_SP);
+    cpu->r[R_PC] = pop(cpu, R_SP);
+    if (!cpu->int_active) {
+        cpu->in_fiq = cpu->in_irq = 0;
+        return 8;
+    }
+    if (cpu->int_depth) {
+        cpu->sb = cpu->int_sb[cpu->int_depth - 1];   /* FR.SB back */
+        cpu->int_depth--;
+        if (cpu->int_is_fiq[cpu->int_depth]) {
+            if (cpu->fiq_depth) cpu->fiq_depth--;
+        } else if (cpu->irq_depth) {
+            cpu->irq_depth--;
+        }
+    } else {
+        cpu->fiq_depth = cpu->irq_depth = 0;
+    }
+    cpu->in_fiq = cpu->fiq_depth ? 1 : 0;
+    cpu->in_irq = cpu->irq_depth ? 1 : 0;
+    return 8;
+}
+
+uint32_t unsp_op_call_imm(unsp_t *cpu, uint16_t op)
+{
+    uint16_t target = unsp_read(cpu, cpu->r[R_PC]);
+    uint16_t sr;
+    cpu->r[R_PC] = (uint16_t)(cpu->r[R_PC] + 1);
+    push(cpu, cpu->r[R_PC], R_SP);
+    push(cpu, cpu->r[R_SR], R_SP);
+    cpu->r[R_PC] = target;
+    sr = (uint16_t)(cpu->r[R_SR] & 0xFFC0u);
+    cpu->r[R_SR] = (uint16_t)(sr | (op & 0x3F));
+    return 9;
+}
+
+uint32_t unsp_op_goto_imm(unsp_t *cpu, uint16_t op)
+{
+    uint16_t target = unsp_read(cpu, cpu->r[R_PC]);
+    uint16_t sr;
+    cpu->r[R_PC] = (uint16_t)(cpu->r[R_PC] + 1);
+    cpu->r[R_PC] = target;
+    sr = (uint16_t)(cpu->r[R_SR] & 0xFFC0u);
+    cpu->r[R_SR] = (uint16_t)(sr | (op & 0x3F));
+    return 5;
+}
+
+uint32_t unsp_op_goto_mr(unsp_t *cpu)
+{
+    uint16_t target = cpu->r[3];
+    uint16_t sr;
+    cpu->r[R_PC] = target;
+    sr = (uint16_t)(cpu->r[R_SR] & 0xFFC0u);
+    cpu->r[R_SR] = (uint16_t)(sr | (cpu->r[4] & 0x3F));
+    return 5;
+}
+
 static uint32_t execute(unsp_t *cpu, uint16_t op)
 {
     int op0 = (op >> 12) & 15;
@@ -211,90 +332,20 @@ static uint32_t execute(unsp_t *cpu, uint16_t op)
     int opn = (op >> 3) & 7;
     int opb = op & 7;
     uint32_t r0, r1 = 0, r2 = 0;
-    uint16_t sr;
 
-    if (op == 0x9A90) {                   /* retf: pop sr, pc */
-        cpu->r[R_SR] = pop(cpu, R_SP);
-        cpu->r[R_PC] = pop(cpu, R_SP);
-        /* An ISR may end with a plain RETF instead of RETI, but a RETF that
-         * only returns from a subroutine *inside* the ISR must not release the
-         * interrupt lock (see the comment in unsp.h; that leak let the
-         * level-triggered UART interrupt re-enter the handler and eat two
-         * stack words per received byte).  A level is released only once the
-         * stack is back at (or above) the value it had when that interrupt
-         * was taken. */
-        if (!cpu->int_active) {
-            /* Host-managed vectors: hosts that fire the peripheral interrupts
-             * themselves (e.g. emu\main_linux.c / main_stm32.c) keep the
-             * historical "a RETF ends the handler" behaviour so their output
-             * stays byte-identical.  Note the MS01 player no longer does this -
-             * it runs the real 061 firmware, which takes its own interrupts. */
-            cpu->in_fiq = cpu->in_irq = 0;
-            return 5;
-        }
-        while (cpu->int_depth &&
-               cpu->r[R_SP] >= cpu->int_sp[cpu->int_depth - 1]) {
-            cpu->sb = cpu->int_sb[cpu->int_depth - 1];   /* FR.SB back */
-            cpu->int_depth--;
-            if (cpu->int_is_fiq[cpu->int_depth])
-                cpu->fiq_depth--;
-            else if (cpu->irq_depth)
-                cpu->irq_depth--;
-        }
-        cpu->in_fiq = cpu->fiq_depth ? 1 : 0;
-        cpu->in_irq = cpu->irq_depth ? 1 : 0;
-        return 5;
-    }
-    if (op == 0x9A98) {                   /* reti */
-        cpu->r[R_SR] = pop(cpu, R_SP);
-        cpu->r[R_PC] = pop(cpu, R_SP);
-        if (!cpu->int_active) {
-            cpu->in_fiq = cpu->in_irq = 0;
-            return 8;
-        }
-        if (cpu->int_depth) {
-            cpu->sb = cpu->int_sb[cpu->int_depth - 1];   /* FR.SB back */
-            cpu->int_depth--;
-            if (cpu->int_is_fiq[cpu->int_depth]) {
-                if (cpu->fiq_depth) cpu->fiq_depth--;
-            } else if (cpu->irq_depth) {
-                cpu->irq_depth--;
-            }
-        } else {
-            cpu->fiq_depth = cpu->irq_depth = 0;
-        }
-        cpu->in_fiq = cpu->fiq_depth ? 1 : 0;
-        cpu->in_irq = cpu->irq_depth ? 1 : 0;
-        return 8;
-    }
+    if (op == 0x9A90)                     /* retf: pop sr, pc */
+        return unsp_op_retf(cpu);
+    if (op == 0x9A98)                     /* reti */
+        return unsp_op_reti(cpu);
 
     if (op0 == 0xF) {
         int grp = (op >> 6) & 7;
-        if (grp == 1 && (op & 0xF3C0u) == 0xF040u) {         /* call imm16 */
-            uint16_t target = unsp_read(cpu, cpu->r[R_PC]);
-            cpu->r[R_PC] = (uint16_t)(cpu->r[R_PC] + 1);
-            push(cpu, cpu->r[R_PC], R_SP);
-            push(cpu, cpu->r[R_SR], R_SP);
-            cpu->r[R_PC] = target;
-            sr = (uint16_t)(cpu->r[R_SR] & 0xFFC0u);
-            cpu->r[R_SR] = (uint16_t)(sr | (op & 0x3F));
-            return 9;
-        }
-        if (grp == 2 && (op & 0xFFC0u) == 0xFE80u) {         /* goto imm16 */
-            uint16_t target = unsp_read(cpu, cpu->r[R_PC]);
-            cpu->r[R_PC] = (uint16_t)(cpu->r[R_PC] + 1);
-            cpu->r[R_PC] = target;
-            sr = (uint16_t)(cpu->r[R_SR] & 0xFFC0u);
-            cpu->r[R_SR] = (uint16_t)(sr | (op & 0x3F));
-            return 5;
-        }
-        if (grp == 3 && (op & 0xFFC0u) == 0xFEC0u) {          /* goto mr */
-            uint16_t target = cpu->r[3];
-            cpu->r[R_PC] = target;
-            sr = (uint16_t)(cpu->r[R_SR] & 0xFFC0u);
-            cpu->r[R_SR] = (uint16_t)(sr | (cpu->r[4] & 0x3F));
-            return 5;
-        }
+        if (grp == 1 && (op & 0xF3C0u) == 0xF040u)           /* call imm16 */
+            return unsp_op_call_imm(cpu, op);
+        if (grp == 2 && (op & 0xFFC0u) == 0xFE80u)           /* goto imm16 */
+            return unsp_op_goto_imm(cpu, op);
+        if (grp == 3 && (op & 0xFFC0u) == 0xFEC0u)            /* goto mr */
+            return unsp_op_goto_mr(cpu);
         switch (grp) {
         case 0: return do_mul(cpu, op, 0);                    /* MUL us */
         case 2: case 3: return do_muls(cpu, op, 0);          /* MULS us */
@@ -516,12 +567,24 @@ static uint32_t execute(unsp_t *cpu, uint16_t op)
     return 3;
 }
 
+/* ---------------- dynarec 准备：指令直方图 ----------------
+ * NC3_JIT_HIST=1 时统计 (op0,op1) 分布，用来决定 x86-64 发射器先覆盖哪些 opcode
+ * （JIT 只发射热子集，其余 opcode 结束基本块并回落到解释器，见改造计划 §35）。
+ * 关掉时只是一次全局变量读取，可忽略。 */
+int unsp_hist_enabled = 0;
+uint32_t unsp_hist[16][8];
+uint32_t unsp_hist_op[65536];      /* 精确到 16 位 opcode 的计数（挑 JIT 热子集用） */
+
 uint32_t unsp_step(unsp_t *cpu)
 {
     uint16_t lpc = cpu->r[R_PC];
     uint16_t op = unsp_read(cpu, lpc);
     uint32_t cycles;
 
+    if (unsp_hist_enabled) {
+        unsp_hist[(op >> 12) & 15][(op >> 6) & 7]++;
+        unsp_hist_op[op]++;
+    }
     cpu->r[R_PC] = (uint16_t)(lpc + 1);
     cycles = execute(cpu, op);
     cpu->cicount += cycles;

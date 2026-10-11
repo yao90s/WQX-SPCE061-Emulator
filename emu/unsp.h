@@ -119,6 +119,19 @@ void unsp_write(unsp_t *cpu, uint16_t addr, uint16_t value);
 /* Execute one instruction; returns the number of cycles it took. */
 uint32_t unsp_step(unsp_t *cpu);
 
+/* 控制转移语义块：解释器（unsp_step/execute）与 dynarec（emu/unsp_jit.c）共用
+ * 同一份实现，保证两边逐字节一致。返回值 = 该指令占的周期数。 */
+uint32_t unsp_op_retf(unsp_t *cpu);
+uint32_t unsp_op_reti(unsp_t *cpu);
+uint32_t unsp_op_call_imm(unsp_t *cpu, uint16_t op);   /* F040: call imm16 */
+uint32_t unsp_op_goto_imm(unsp_t *cpu, uint16_t op);   /* FE80: goto imm16 */
+uint32_t unsp_op_goto_mr(unsp_t *cpu);                /* FEC0: goto mr (r3) */
+
+/* dynarec 准备用：指令直方图（NC3_JIT_HIST=1 打开，见改造计划 §35） */
+extern int      unsp_hist_enabled;
+extern uint32_t unsp_hist[16][8];
+extern uint32_t unsp_hist_op[65536];    /* 精确到 16 位 opcode 的计数 */
+
 /* Run until *stop_pc is reached or budget cycles are consumed.
  * Returns the number of cycles executed. */
 uint32_t unsp_run_until(unsp_t *cpu, uint16_t stop_pc, uint32_t budget);

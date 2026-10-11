@@ -70,6 +70,28 @@ void n3_init(nc3000_link_t *l, spce_t *m, uint32_t gap);
 void n3_run(nc3000_link_t *l, uint32_t steps);
 void n3_run_steps(nc3000_link_t *l, uint32_t steps);   /* alias, no audio gating */
 
+/* ---- 可选的 dynarec 加速器（x86-64）-------------------------------------
+ * 引擎本体在 emu/unsp_jit_x64.c；入口由主程序用 n3_set_jit() 注册进来：
+ *   - 注册了且 `NC3_JIT=1` → n3_run_steps() 先让 JIT 跑（JIT 内部逐条调用
+ *     与解释器**同一个** pre/post 钩子，返回条数），剩下的照旧走解释器；
+ *   - 没注册（老工装 tcc 的 word.exe / s200_map.exe … 只链 nc3000_dsp.c + unsp.c）
+ *     或 JIT 不可用（32 位 / 非 x86-64）→ 全解释器，行为一字不变。
+ */
+typedef struct n3_jit_ops {
+    void *(*create)(void);
+    void  (*destroy)(void *j);
+    void  (*set_hooks)(void *j, void (*pre)(void *ctx), void (*post)(void *ctx), void *ctx);
+    void  (*reset)(void *j);
+    uint32_t (*run)(void *j, unsp_t *cpu, uint32_t budget);
+    uint32_t (*run_one)(void *j, unsp_t *cpu, uint32_t budget);
+    void  (*stats)(void *j, uint32_t *blocks, uint32_t *bytes, uint32_t *flushes);
+} n3_jit_ops;
+void n3_set_jit(const n3_jit_ops *ops);
+/* 丢掉已翻译的块（换固件 / 重新 init 之前必须调用）*/
+void n3_jit_reset(void);
+/* 诊断：已翻译块数 / 代码缓存用量 / 缓存清空次数（没启用时都是 0）*/
+void n3_jit_stats(uint32_t *blocks, uint32_t *bytes, uint32_t *flushes);
+
 /* --- primitives (BIOS routines) --------------------------------------- */
 int  n3_ready(nc3000_link_t *l);                    /* $FABE: 1 = ready    */
 int  n3_send(nc3000_link_t *l, uint8_t b);          /* $FB1C: 1 = accepted */
