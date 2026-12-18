@@ -9,6 +9,7 @@
  *   usage: wire_replay <wire.bin> <out.wav> [sample_rate]
  */
 #include <stdio.h>
+#include "pcm_wav.h"
 #include <stdlib.h>
 #include <string.h>
 #include "spce061a.h"
@@ -32,26 +33,20 @@ static nc3000_link_t link;
 static int16_t pcm[1 << 22];
 static uint32_t pcm_n;
 
-static void dac_cb(void *ctx, uint16_t addr, uint16_t value)
+static void dac_cb(void *ctx, int16_t sample)
 {
     (void)ctx;
-    if (addr == 0x7016u && pcm_n < (uint32_t)(sizeof pcm / sizeof pcm[0]))
-        pcm[pcm_n++] = (int16_t)((int32_t)value - 0x8000);
+    if (pcm_n < (uint32_t)(sizeof pcm / sizeof pcm[0]))
+        pcm[pcm_n++] = sample;
 }
 
 static void write_wav(const char *path, uint32_t rate)
 {
     FILE *f = fopen(path, "wb");
-    uint32_t i, n = pcm_n, data = n * 2, riff = 36 + data;
+    uint32_t n = pcm_n;
     uint8_t h[44];
     if (!f) { printf("cannot write %s\n", path); return; }
-    memcpy(h, "RIFF", 4); memcpy(h + 4, &riff, 4); memcpy(h + 8, "WAVE", 4);
-    memcpy(h + 12, "fmt ", 4);
-    i = 16; memcpy(h + 16, &i, 4);
-    h[20] = 1; h[21] = 0; h[22] = 1; h[23] = 0;
-    memcpy(h + 24, &rate, 4); memcpy(h + 28, &rate, 4);
-    h[32] = 2; h[33] = 0; h[34] = 16; h[35] = 0;
-    memcpy(h + 36, "data", 4); memcpy(h + 40, &data, 4);
+    pcm_wav_header(h, rate, n);
     fwrite(h, 1, 44, f);
     if (n) fwrite(pcm, 2, n, f);
     fclose(f);
@@ -78,7 +73,7 @@ int main(int argc, char **argv)
     m.cpu.vec_loaded = 1;
     m.cpu.ld_sets_flags = 1;
     m.khz_on = 1;
-    m.io_trace = dac_cb;
+    m.audio_sink = dac_cb;
     m.cpu.r[0] = 0x07FF;
     m.cpu.r[7] = m.cpu.vec_area[2];
     n3_init(&link, &m, 40);
@@ -101,10 +96,10 @@ int main(int argc, char **argv)
     }
     /* drain so the firmware publishes everything it has */
     {
-        uint32_t quiet = 0, last = pcm_n;
+        uint32_t quiet = 0, last = m.dar2_writes;
         for (k = 0; k < 200000u; k++) {
             n3_run_steps(&link, 20000);
-            if (pcm_n == last) quiet += 20000; else { last = pcm_n; quiet = 0; }
+            if (m.dar2_writes == last) quiet += 20000; else { last = m.dar2_writes; quiet = 0; }
             if (quiet > 8000000u) break;      /* 8 M instructions without new samples */
         }
     }

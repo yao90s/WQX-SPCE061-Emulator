@@ -21,7 +21,6 @@ void n3_init(nc3000_link_t *l, spce_t *m, uint32_t gap)
     memset(l, 0, sizeof *l);
     l->m = m;
     l->gap = gap ? gap : 40;
-    l->fire_every = 1538;               /* instructions per output sample */
     m->uart_tx = rx_cb;
     m->uart_tx_ctx = l;
 }
@@ -36,14 +35,6 @@ static void audio_pace(nc3000_link_t *l)
 {
     spce_t *m = l->m;
 
-    /* The host owns the DAC clock (NC3000 emulator: see audio_off in the .h). */
-    if (l->audio_off)
-        return;
-    /* The chip only opens the audio gate (bit12 of [0x0000]) once a stream is
-     * running; until then TimerA must not fire, exactly like the real board
-     * where the decoder has not armed it yet. */
-    if (!(m->cpu.ram[0x0000] & 0x1000u))
-        return;
     if (++l->fire_count < l->fire_every)
         return;
     if (l->no_hold) {                    /* data-driven: fire unconditionally */
@@ -76,9 +67,15 @@ static void step_pre(void *ctx)
 static void step_post(void *ctx)
 {
     nc3000_link_t *l = (nc3000_link_t *)ctx;
-    if (l->tick_div <= 1 || (l->steps % l->tick_div) == 0)
-        spce_tick(l->m, 1);
-    audio_pace(l);
+    int manual = l->fire_every && !l->audio_off && (l->m->cpu.ram[0] & 0x1000u);
+    if (l->tick_div <= 1 || (l->steps % l->tick_div) == 0) {
+        if (manual)
+            spce_tick_external_a(l->m, 1);
+        else
+            spce_tick(l->m, 1);
+    }
+    if (manual) audio_pace(l);
+    else l->fire_count = 0;
     l->steps++;
 }
 
@@ -413,12 +410,10 @@ int n3_start(nc3000_link_t *l, uint8_t param)
     return send2(l, 0x99, param);
 }
 
-/* $FAEE: 0x44 <min(level, RAM[0x0A98])>. */
+/* 0x0A98 belongs to the 6502 host. The 283D table at C6B2 has 16 entries. */
 int n3_volume(nc3000_link_t *l, uint8_t level)
 {
-    uint16_t max = l->m->cpu.ram[0x0A98];
-    if (max && level > max)
-        level = (uint8_t)max;
+    if (level > 15) level = 15;
     return send2(l, 0x44, level);
 }
 
@@ -454,7 +449,7 @@ int n3_tts_record(nc3000_link_t *l, uint8_t r3, uint8_t cnt, uint8_t r4)
 int n3_stream2(nc3000_link_t *l, const uint8_t *blk15)
 {
     int i;
-    if (!n3_ready(l)) return 0;
+    if (!blk15 || !n3_ready(l)) return 0;
     if (!n3_send(l, 0x33)) return 0;
     for (i = 0; i < 15; i++)
         if (!n3_send(l, blk15[i])) return 0;
@@ -466,6 +461,7 @@ int n3_stream2(nc3000_link_t *l, const uint8_t *blk15)
 int n3_stream1(nc3000_link_t *l, uint16_t len, const uint8_t *payload)
 {
     uint16_t i;
+    if (len > 255 || (len && !payload)) return 0;
     if (!n3_ready(l)) return 0;
     if (!n3_send(l, 0x22) || !n3_send(l, (uint8_t)len)) return 0;
     for (i = 0; i < len; i++)

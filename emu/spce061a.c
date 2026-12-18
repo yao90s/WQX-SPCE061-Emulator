@@ -31,6 +31,11 @@
 
 static void audio_push(spce_t *m, uint16_t value)
 {
+    int16_t pcm = (int16_t)((int32_t)value - 0x8000);
+    if (m->audio_sink) {
+        m->audio_sink(m->audio_sink_ctx, pcm);
+        return;
+    }
     uint32_t next = m->audio_head + 1;
     if (next - m->audio_tail > SPCE_AUDIO_RING) {
         m->audio_overruns++;
@@ -39,9 +44,30 @@ static void audio_push(spce_t *m, uint16_t value)
     /* The on-chip DAC is unsigned with 0x8000 = mid scale; I2S wants signed PCM
      * centred on zero, so remove the offset (same convention as the host-side
      * A1600/MS01 players). */
-    m->audio[m->audio_head & (SPCE_AUDIO_RING - 1)] =
-        (int16_t)((int32_t)value - 0x8000);
+    m->audio[m->audio_head & (SPCE_AUDIO_RING - 1)] = pcm;
     m->audio_head = next;
+}
+
+/* SPCE061A Programming Guide v1.2 section 13. Each DAR holds an unsigned
+ * left-aligned 10-bit code. Control bits 8:7 and 6:5 select direct (0),
+ * Timer A (1), Timer B (2), or either (3). The NC3000 firmware sends
+ * mono audio to DAC2. DAC1 is independent and must not add PCM frames. */
+enum { DAC_TIMER_A = 1, DAC_TIMER_B = 2, DAC_DISABLED = 2 };
+
+static void dac_latch(spce_t *m, unsigned timer, unsigned prior)
+{
+    if (m->dac_ctrl & DAC_DISABLED) return;
+    unsigned mode1 = (m->dac_ctrl >> 7) & 3u;
+    unsigned mode2 = (m->dac_ctrl >> 5) & 3u;
+    if ((mode1 & timer) && !(mode1 & prior))
+        m->dac1 = m->dar1;
+    if ((mode2 & timer) && !(mode2 & prior)) {
+        m->dac2 = m->dar2;
+        /* 283D leaves zero in DAR2 at shutdown and enables the DAC well
+         * before priming it again. Keep that stale DC level off the speaker.
+         * A zero actually written during playback is a valid negative peak. */
+        if (m->dar2_valid) audio_push(m, m->dac2);
+    }
 }
 
 /* The sample rate the firmware itself is running at, derived from the TimerA
@@ -102,6 +128,8 @@ static uint16_t io_read(void *ctx, uint16_t addr)
     case 0x700A: return m->timer_a_count;
     case 0x700C: return m->timer_b_count;
     case 0x7010: return m->int_ctrl;
+    case 0x7016: return m->dar2;
+    case 0x7017: return m->dar1;
     case 0x7014: return m->adc_value;
     case 0x7015:                             /* P_ADC_Ctrl: b15 = RDY.  The A/D
                                               * model is instantaneous, so the
@@ -184,17 +212,20 @@ static void io_write(void *ctx, uint16_t addr, uint16_t value)
         break;
     case 0x7014: m->adc_value = value; break;
     case 0x7015: m->adc_ctrl = value; break;
-    /*
-     * P_DAC1/P_DAC2。
-     *
-     * ⚠️ 0x0000 是固件的"DAC 关/静音"值，不是"最负的样本"：实测整首歌里它只出现在
-     * 061 刚启动时（3 个）和停止播放的那一刻（1 个），播放过程里从不出现。
-     * 而下面 audio_push() 是把无符号 DAC 值减 0x8000 变成有符号 PCM 的，
-     * 0x0000 会变成 **-32768（满量程）** ⇒ 停止时"啪"一声（用户 2026-09-27 反馈
-     * "退出游戏后有简短噪音"，实测就是这个尖峰）。真机不会响，所以这里按静音处理。
-     */
-    case 0x7016: m->dac2 = value; audio_push(m, value ? value : 0x8000); break;   /* P_DAC2 */
-    case 0x7017: m->dac1 = value; audio_push(m, value ? value : 0x8000); break;   /* P_DAC1 */
+    case 0x7016:
+        m->dar2_writes++;
+        m->dar2 = value & 0xffc0u;
+        m->dar2_valid = 1;
+        if (!(m->dac_ctrl & (DAC_DISABLED | 0x0060u))) {
+            m->dac2 = m->dar2;
+            audio_push(m, m->dac2);
+        }
+        break;
+    case 0x7017:
+        m->dar1 = value & 0xffc0u;
+        if (!(m->dac_ctrl & (DAC_DISABLED | 0x0180u)))
+            m->dac1 = m->dar1;
+        break;
     case 0x7021: m->uart_cmd1 = value; break;
     case 0x7022: m->uart_cmd2 = value; break;
     case 0x7023:                              /* P_UART_Data: transmit */
@@ -215,7 +246,12 @@ static void io_write(void *ctx, uint16_t addr, uint16_t value)
         m->uart_baud_hi = value;
         notify_baud(m);
         break;
-    case 0x702A: m->dac_ctrl = value; break;
+    case 0x702A:
+        m->dac_ctrl = value;
+        if (value & DAC_DISABLED) m->dar2_valid = 0;
+        if (!(value & (DAC_DISABLED | 0x0060u))) m->dac2 = m->dar2;
+        if (!(value & (DAC_DISABLED | 0x0180u))) m->dac1 = m->dar1;
+        break;
     case 0x702B: m->adc_mux = value; break;
     case 0x702D: m->int_mask = value; break;
     default: break;
@@ -253,19 +289,6 @@ void spce_uart_rx(spce_t *m, uint8_t byte)
     /* RxRDY -> UART IRQ (_IRQ7) when P_UART_Command1 b7 (RxIntEn) is set. */
     if ((m->uart_cmd1 & 0x0080u) && m->cpu.enable_irq)
         unsp_interrupt(&m->cpu, 3 + 7);
-}
-
-/* The UART interrupt is level-driven: as long as RxRDY is set and RxIntEn is
- * on, _IRQ7 keeps being requested until the handler reads P_UART_Data.  That is
- * why a byte already sitting in the FIFO is still delivered when the firmware
- * only enables the interrupt later (which is exactly what 061.dat does: it
- * injects nothing, runs its UART init, then waits for 0x0ABB).  Call this from
- * the host's instruction loop. */
-void spce_poll_irq(spce_t *m)
-{
-    if (m->uart_rx_head != m->uart_rx_tail &&
-        (m->uart_cmd1 & 0x0080u) && m->cpu.enable_irq)
-        unsp_interrupt(&m->cpu, 3 + 7);        /* _IRQ7 */
 }
 
 void spce_set_io_a(spce_t *m, uint16_t levels)
@@ -323,93 +346,82 @@ static uint32_t src_step(const struct clock_sel *s, uint32_t fosc, uint32_t cpu_
     return (uint32_t)((((uint64_t)num << 20) * cpu_div) / fosc >> 4);
 }
 
-/* src_step() 只依赖 (源选择, fosc, cpu_div)，而这三者极少变（TimerA 在放音的
- * 整段时间里都是同一个配置）。不缓存的话 spce_tick() 每条指令都要做 1~2 次
- * **64 位除法**（实测这是 061 每步开销的大头：TimerA 一直开着）。这里按
- * (fosc, div) 缓存整张表，配置一变就整表重算 —— 仍然是纯函数，语义不变。
- * 缓存是全局的，但 src_step() 与具体实例无关，所以多实例共用同一张表也是对的。 */
-static uint32_t s_step_a[8], s_step_b[8], s_step_c[8];
-static uint32_t s_step_fosc, s_step_div;
-static int      s_step_valid;
-
-static void step_cache_sync(uint32_t fosc, uint32_t div)
+/* Cache the two resolved rates on each device. Hosts can set fosc and the
+ * timer registers directly, so include all clock inputs in the cache key. */
+static void timer_clock_update(spce_t *m, uint32_t select)
 {
-    int i;
-    if (s_step_valid && s_step_fosc == fosc && s_step_div == div) return;
-    s_step_fosc = fosc;
-    s_step_div = div;
-    s_step_valid = 1;
-    for (i = 0; i < 8; i++) {
-        s_step_a[i] = src_step(&src_a[i], fosc, div);
-        s_step_b[i] = src_step(&src_b[i], fosc, div);
-        s_step_c[i] = src_step(&src_c[i], fosc, div);
+    const uint32_t div = m->cpu_div ? m->cpu_div : 1;
+    const uint32_t a = select & 7u;
+    const uint32_t b = (select >> 3) & 7u;
+    const uint32_t c = select >> 6;
+    uint32_t step_a = src_step(&src_a[a], m->fosc, div);
+
+    /* Timer A ANDs its sources. B=6 passes A through. */
+    if (b != 6u) {
+        uint32_t step_b = src_step(&src_b[b], m->fosc, div);
+        if (step_b && step_b < step_a)
+            step_a = step_b;
     }
+    m->timer_a_step = step_a;
+    m->timer_b_step = src_step(&src_c[c], m->fosc, div);
+    m->timer_clock_select = select;
+    m->timer_clock_fosc = m->fosc;
+    m->timer_clock_div = m->cpu_div;
 }
 
-void spce_tick(spce_t *m, uint32_t cycles)
+static inline void tick_cycle(spce_t *m, int external_a)
 {
-    uint32_t div = m->cpu_div ? m->cpu_div : 1;
-    uint32_t step, ticks;
+    const uint32_t select = (m->timer_a_ctrl & 0x3fu) | ((m->timer_b_ctrl & 7u) << 6);
+    const uint32_t fosc = m->fosc;
+    const uint32_t div = m->cpu_div;
+    if (m->timer_clock_select != select || m->timer_clock_fosc != m->fosc ||
+        m->timer_clock_div != m->cpu_div)
+        timer_clock_update(m, select);
+    uint32_t step_b = m->timer_b_step;
 
-    step_cache_sync(m->fosc, div);
-
-    /* Timer A: source A AND source B.  Source A = 110 (constant 0) stops it;
-     * source B = 110 is "constant 1" and simply passes source A through.  If
-     * source B is a real clock we conservatively use the slower of the two.
-     * The 16-bit counter counts up from the preload value and overflows to
-     * 0x10000 (guide section 6.1). */
-    if ((m->timer_a_ctrl & 7u) != 6u) {
-        step = s_step_a[m->timer_a_ctrl & 7u];
-        if (((m->timer_a_ctrl >> 3) & 7u) != 6u) {
-            uint32_t b = s_step_b[(m->timer_a_ctrl >> 3) & 7u];
-            if (b && b < step)
-                step = b;
-        }
-        m->timer_frac += cycles * step;
-        ticks = m->timer_frac >> 16;
-        m->timer_frac &= 0xFFFFu;
+    /* Both timers can overflow on the same edge. In "either" mode
+     * that is a single latch event, even when both IRQs are enabled. */
+    unsigned timer_a_edge = 0;
+    if (!external_a && (select & 7u) != 6u) {
+        uint32_t frac = m->timer_frac + m->timer_a_step;
+        uint32_t ticks = frac >> 16;
+        m->timer_frac = frac & 0xffffu;
         if (ticks) {
-            uint32_t count = m->timer_a_count;
-            /* the counter counts up and overflows past 0xFFFF, so the ticks
-             * remaining are 0x10000 - count (NOT data - count) */
-            uint32_t period = 0x10000u - (count & 0xFFFFu);
-            if (ticks >= period) {
-                ticks -= period;
-                m->timer_a_count = (uint16_t)(m->timer_a_data + ticks);
+            uint32_t count = m->timer_a_count + ticks;
+            if (count > 0xffffu) {
+                m->timer_a_count = (uint16_t)(m->timer_a_data + count);
+                /* The ISR writes the code for the next timer edge. */
+                dac_latch(m, DAC_TIMER_A, 0);
+                timer_a_edge = DAC_TIMER_A;
                 m->int_flags |= INT_FIQ_TMA | INT_IRQ1_TMA;
                 if (m->int_ctrl & INT_FIQ_TMA)
                     unsp_interrupt(&m->cpu, 1);            /* FIQ  */
                 else if (m->int_ctrl & INT_IRQ1_TMA)
                     unsp_interrupt(&m->cpu, 3 + 1);        /* IRQ1 */
             } else {
-                /* The counter counts UP from the preload value and overflows
-                 * past 0xFFFF (see the period computation above), so the
-                 * non-overflow case has to *add* the elapsed ticks.  Subtracting
-                 * them made TimerA count down: the preload never came back, the
-                 * remaining "period" grew without bound and the audio FIQ fired
-                 * only a handful of times per million instructions. */
-                m->timer_a_count = (uint16_t)(count + ticks);
+                m->timer_a_count = (uint16_t)count;
             }
         }
     }
 
-    /* Timer B: single source C. */
-    if ((m->timer_b_ctrl & 7u) != 6u) {
-        step = s_step_c[m->timer_b_ctrl & 7u];
-        m->timer_frac_b += cycles * step;
-        ticks = m->timer_frac_b >> 16;
-        m->timer_frac_b &= 0xFFFFu;
+    /* An interrupt stack write can touch I/O before Timer B advances. */
+    const uint32_t source_b = m->timer_b_ctrl & 7u;
+    if (source_b != 6u) {
+        if (source_b != (select >> 6))
+            step_b = src_step(&src_c[source_b], fosc, div ? div : 1);
+        uint32_t frac = m->timer_frac_b + step_b;
+        uint32_t ticks = frac >> 16;
+        m->timer_frac_b = frac & 0xffffu;
         if (ticks) {
-            uint32_t count = m->timer_b_count;
-            uint32_t period = 0x10000u - (count & 0xFFFFu);
-            if (ticks >= period) {
-                ticks -= period;
-                m->timer_b_count = (uint16_t)(m->timer_b_data + ticks);
+            uint32_t count = m->timer_b_count + ticks;
+            if (count > 0xffffu) {
+                m->timer_b_count = (uint16_t)(m->timer_b_data + count);
+                dac_latch(m, DAC_TIMER_B, timer_a_edge);
                 m->int_flags |= INT_IRQ2_TMB | INT_FIQ_TMB;
                 if (m->int_ctrl & INT_IRQ2_TMB)
                     unsp_interrupt(&m->cpu, 3 + 2);        /* IRQ2 */
             } else {
-                m->timer_b_count = (uint16_t)(count + ticks);
+                m->timer_b_count = (uint16_t)count;
             }
         }
     }
@@ -417,7 +429,7 @@ void spce_tick(spce_t *m, uint32_t cycles)
     /* 1 kHz timebase: Fosc/1024 (the SPCE061A's RTC-style tick).  Only the
      * hosts that need it turn it on; see the field comment in spce061a.h. */
     if (m->khz_on) {
-        m->khz_frac += cycles;
+        m->khz_frac++;
         if (m->khz_frac >= 48000u) {
             m->khz_frac -= 48000u;
             m->int_flags |= INT_IRQ4_1KHZ;
@@ -427,12 +439,24 @@ void spce_tick(spce_t *m, uint32_t cycles)
     }
 }
 
+void spce_tick(spce_t *m, uint32_t cycles)
+{
+    /* Keep distinct edges distinct in batched calls. The CPU uses cycles=1. */
+    while (cycles--) tick_cycle(m, 0);
+}
+
+void spce_tick_external_a(spce_t *m, uint32_t cycles)
+{
+    while (cycles--) tick_cycle(m, 1);
+}
+
 void spce_timer_fire_audio(spce_t *m)
 {
     /* Re-arm TimerA with the period the firmware programmed and raise its FIQ.
      * Called once per output sample by the host, this decouples the audio rate
      * from the interpreter's speed (see the header comment). */
     m->timer_a_count = m->timer_a_data;
+    dac_latch(m, DAC_TIMER_A, 0);
     m->int_flags |= INT_FIQ_TMA;
     unsp_interrupt(&m->cpu, 1);
 }

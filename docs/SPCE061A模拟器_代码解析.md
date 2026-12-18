@@ -36,7 +36,7 @@
 
 ```
 码流字节 ──(UART 收)→ 固件解析器 → 解码环(RAM) → 解码内核(FIQ 驱动) → DAC(0x7016)
-        → audio[] 环形缓冲 → 你的 I2S/声卡      （或 io_trace 抓 DAC → WAV）
+        → audio[] 环形缓冲 → 你的 I2S/声卡      （或 audio_sink 接收 PCM → WAV）
 ```
 
 ---
@@ -234,13 +234,12 @@ push(PC); push(SR); PC = vector;
 所以宿主必须在指令循环里调 `spce_poll_irq()`（`:248`），
 这也解释了"固件先初始化 UART、后开中断，字节不会丢"。
 
-### 3.5 DAC → 音频环
+### 3.5 DAC 与音频环
 
-* `0x7016`(P_DAC2) / `0x7017`(P_DAC1) 写入都会 `audio_push()`（`:32`）：
-  DAC 是无符号、`0x8000` 为中点，环里存 **减去中点** 的 `int16`。
-* 环 `audio[4096]`，`audio_head/tail` 无锁递增；写满时**丢最旧**并计 `audio_overruns`。
-* 取样本：`spce_audio_avail()` / `spce_audio_get()`（`spce061a.h:138`）；
-  也支持用 `io_trace` 直接抓 `0x7016`（A1600 的播放器就是这么抓的）。
+* `0x7016` 和 `0x7017` 分别对应 DAR2 和 DAR1，回读值只保留高 10 位。`0x702A` 的位 8–7 和 6–5 分别选择 DAC1 和 DAC2 的更新方式。位 1 置位时关闭输出。
+* 直接模式写入即生效。定时模式在 Timer A、Timer B 或任一计时器溢出时锁存，再处理相应中断。两个计时器同时溢出时，同一通道只锁存一次。
+* NC3000 的单声道只取 DAC2，输出为 `(value & 0xFFC0) - 32768`。有效的零码对应负峰值。关闭后重新启用时，等待新数据再输出，以免播放上次关机时残留的零码。
+* 默认使用 4096 点音频环，写满时丢最旧的数据并计入 `audio_overruns`。用 `spce_audio_avail()` 和 `spce_audio_get()` 取样。设置 `audio_sink` 后，PCM 直接交给回调。`io_trace` 仍记录未量化的寄存器写入。
 
 ### 3.6 时钟、分频与"固件当前采样率"
 
@@ -250,17 +249,13 @@ push(PC); push(SR); PC = vector;
   实测：`P_TimerA_Data=0xFCFF` → **31,958 Hz**（A1600/S200，等于 8 kHz 的 4 倍上采样）；
   S600 单词播放期间 `0xFD64` → **36,790 Hz**（≈12 kHz 内容的 3 倍多）。
 
-### 3.7 "音频节拍"设计：把音频时钟交给宿主
+### 3.7 音频时钟
 
-`spce_timer_fire_audio()`（`:378`）**只做一件事**：把 TimerA 重装成固件写的值并拉一次 FIQ。
-于是宿主可以按"**每个输出样本调一次**"来驱动音频（`emu\main_linux_fwstream.c` 的注释
-和 `host\nc3000_dsp.c` 的 `audio_pace()`），不必真的按 49 MHz 去跑外设时钟：
+`n3_init()` 默认设置 `fire_every = 0`。`spce_tick()` 推进定时器，锁存时机由固件的配置决定。
+诊断时可以把 `fire_every` 设为正数。播放门打开时，`spce_tick_external_a()` 继续推进其他时钟，`audio_pace()` 按指定指令间隔触发 Timer A。
+`spce_timer_fire_audio()` 会重装计数器、锁存 DAC 并请求 FIQ。
 
-* 用解释器全速跑 `spce_tick()` 也能对，但**慢且对参数敏感**；
-* 用"样本时钟驱动"后，音频内容与宿主速度无关，只要求每样本给足够指令数
-  （默认 `fire_every = 1538` ≈ 49.152 MHz / 31.958 kHz）。
-* `audio_pace()` 里额外的"**别跑过半缓冲**"判断（比较 `[0x04C1]` 与 `[0x04CD]`）
-  是 A1600/S600 内核的硬要求：FIQ 每 4 次吃一个环字，跑过头就把解码器顶死。
+STM32 入口以 I2S 输出帧为单位分配 CPU 预算。一个输出帧可能包含多个 DAC 更新，`spce_i2s_frame()` 在更新之间执行指令并保留最后一个样本。没有新更新时沿用前值，DAC 禁用时输出静音。
 
 ### 3.8 DSP 握手的两个引脚（`spce061a.h:108` 起）
 
@@ -326,21 +321,12 @@ ready 线的输入。
 | `n3_stop_ack()` | `$FA44/$FCF3` | `0xAA 0x00` → 等 `0xAA 0x00` |
 | `n3_end_ack()` | `$FA98` | `0xAA 0x03` → 条件应答（`[0x0000]` bit10） |
 | `n3_start()` | `$FAE3` | `0x99 <参数>` |
-| `n3_volume()` | `$FAEE` | `0x44 <level>`，先按 `RAM[0x0A98]` 夹住 |
+| `n3_volume()` | `$FAEE` | `0x44 <level>`，按 283D 固件音量表限制在 0–15，0x0A98 属于 6502 主机 |
 | `n3_speed()` | `$FB01` | `0x55 <表[idx]>`，表 `{06,09,0C,0F,12}` |
 | `n3_tts_header/record()` | bank0B `$9AFA/$9B27` | `0x11 0x01 n` / `0x11 0x03 r3 cnt r4` |
 | `n3_stream2/1()` | `$FC7D/$FCB6` | `0x33`+15B 定长块 / `0x22`+长度+负载 |
 
-执行与节拍（`n3_run_steps` @ `:61`）：
-
-```c
-for (i = 0; i < steps; i++) {
-    spce_poll_irq(m);          // 电平触发的 UART 中断
-    unsp_step(&m->cpu);        // 跑一条指令
-    if (tick_div <= 1 || (steps % tick_div) == 0) spce_tick(m, 1);
-    audio_pace(l);             // 到点就 spce_timer_fire_audio()
-}
-```
+`n3_run_steps()` 在每条指令前检查 UART 中断，在指令后通过 `step_post()` 推进时钟和指令计数。解释器与可选的 JIT 使用同一套回调。时钟选择见第 3.7 节。
 
 `rx_cb`（`:6`）挂在 `spce_t.uart_tx` 上，把 061 发出的字节收进 `link.rx[]`（256 深，溢出计 `rx_overrun`）。
 
@@ -353,7 +339,7 @@ for (i = 0; i < steps; i++) {
 | `emu\main_linux_fwstream.c` | **流式播放的参考实现**：boot 握手 → 按 `RAM[0x0714]`（解析器状态）与 FIFO 排空推进的 4 阶段状态机（`tx_phase 0..3`）→ 抓 DAC 出 WAV。想懂"怎么喂码流"看它 |
 | `host\s200_kern.c` / `s200_map.c` | **直驱**：不跑协议，手工调内核（`call_fn` + 窗口化码流 + 从 `RAM[0x0541]` 取 PCM）。S200 提取工具用的就是这条 |
 | `host\nc3000_word.c` | 单词发音的 **30+ 个 mode**：mode 27 = 真实传输（`0x33` 块 + 逐字节等 ready）；mode 28/29/30/31 = S600 直驱/收割工装；mode 26 = 挂钩解码器装载做逐字节校验；还有 bit 反转、静音帧自校验等对照实验 |
-| `host\nc3000_conformance.c` | **22 项一致性自检**：握手、六种解码器选择、音量/速度、TTS 包、停止/结束应答、A1600 端到端音频回归 |
+| `host\nc3000_conformance.c` | **23 项一致性自检**：握手、六种解码器选择、音量/速度、TTS 包、停止/结束应答、A1600 端到端音频回归 |
 | `emu\main_linux.c` / `main_linux_ms01.c` | A1600 / MS01 命令行播放器。MS01 这个跑**真机 061 固件**（`-fw nand` 可换 NAND 的 `升级061.bin`）+ 主控协议；早期"链接 SDK 示例 MS01.S37 映像"的版本已删除 |
 | `emu\unspemu.py` | 同语义的 Python 解释器（慢，查指令用） |
 
@@ -386,7 +372,7 @@ for (i = 0; i < steps; i++) {
 | 握手循环 | `0x823E` | 固件等 `0xBB 0x0A` 的地方 |
 | 音频 FIQ 向量 | `0xC742` | `P_INT_Ctrl` 的 `FIQ_TMA` 走这里 |
 | 向量表副本 | `0xFC00` | 061.dat 缺 `0xFFF5..0xFFFF`，固件把 11 个向量留在这 |
-| `fire_every` | 1538 | 49.152 MHz / 31.958 kHz ≈ 每输出样本的指令预算 |
+| `fire_every` | 0 | 默认使用固件的 Timer A，正数指定手动节拍的指令间隔 |
 | A1600/S200 采样率 | 31,958 Hz | `P_TimerA_Data=0xFCFF`（重载 769），`Fosc/2/769` |
 | S600 单词采样率 | 36,790 Hz | 播放期间 `0xFD64`（重载 668） |
 | 语速表 | `{06,09,0C,0F,12}` | 主控 `$FB16` 的表；**项目标准档 = 2**（值 0x0C，芯片默认） |

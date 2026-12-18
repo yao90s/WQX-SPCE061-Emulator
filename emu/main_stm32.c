@@ -40,6 +40,7 @@
 #include "main.h"
 #include "unsp.h"
 #include "spce061a.h"
+#include "spce_i2s.h"
 
 extern const uint16_t firmware_061[];
 extern const uint32_t firmware_061_count;
@@ -90,7 +91,7 @@ static spce_t   machine;
 static uint8_t  auto_boot = 1;         /* answer the handshake by ourselves */
 static uint8_t  boot_state;            /* see auto_boot_step() */
 static uint32_t instr_budget_per_sample = 4000;
-static uint32_t rate_acc;              /* fractional audio-tick accumulator */
+static spce_i2s_t i2s_clock;
 static uint32_t rate_now;              /* firmware sample rate we last saw  */
 static uint32_t stat_samples, stat_frames, stat_overruns, stat_fiq;
 static uint32_t stat_instr;            /* emulated instructions executed    */
@@ -296,6 +297,17 @@ void emulator_init(void)
     dbg_num("  firmware words = ", firmware_061_count);
 }
 
+static void emulator_run(uint32_t steps)
+{
+    stat_instr += steps;
+    while (steps--) {
+        unsp_step(&machine.cpu);
+        spce_poll_irq(&machine);
+        chip_uart_pump();
+        auto_boot_step();
+    }
+}
+
 /* Produce one I2S block.  The audio clock - not the emulated clock - drives the
  * firmware's TimerA, so the sample rate is exact even though the interpreter
  * runs slower than a real 49 MHz u'nSP.  The firmware's own TimerA reload value
@@ -305,7 +317,6 @@ static void emulator_produce(int16_t *out, uint32_t nsamples)
     uint32_t i;
     for (i = 0; i < nsamples; i++) {
         uint32_t fw_rate = spce_dac_sample_rate(&machine);
-        uint32_t budget = 0;
 
         if (fw_rate && fw_rate != rate_now) {
             char buf[64];
@@ -314,24 +325,9 @@ static void emulator_produce(int16_t *out, uint32_t nsamples)
                      (unsigned long)fw_rate);
             dbg(buf);
         }
-        /* fire the audio tick(s) that fall inside this output sample period */
-        rate_acc += fw_rate ? fw_rate : OUT_RATE;
-        while (rate_acc >= OUT_RATE) {
-            rate_acc -= OUT_RATE;
-            spce_timer_fire_audio(&machine);
-            stat_fiq++;
-        }
-        while (spce_audio_avail(&machine) == 0 &&
-               budget < instr_budget_per_sample) {
-            unsp_step(&machine.cpu);
-            spce_poll_irq(&machine);          /* UART _IRQ7 is level-driven */
-            chip_uart_pump();
-            auto_boot_step();
-            budget++;
-            stat_instr++;
-        }
+        stat_fiq += spce_i2s_frame(&i2s_clock, &machine, fw_rate, OUT_RATE,
+                instr_budget_per_sample, emulator_run, &out[i]);
         last_pc = machine.cpu.r[7];
-        spce_audio_get(&machine, &out[i]);
         stat_samples++;
     }
     stat_frames++;

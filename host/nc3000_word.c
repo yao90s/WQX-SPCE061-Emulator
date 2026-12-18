@@ -13,6 +13,7 @@
  *   build\word.exe <records.bin> <out.wav>
  */
 #include <stdio.h>
+#include "pcm_wav.h"
 #include <stdlib.h>
 #include <string.h>
 #include "spce061a.h"
@@ -35,7 +36,7 @@ extern const uint16_t firmware_061[];
 static spce_t m;
 static nc3000_link_t link;
 static int16_t pcm[1 << 22];
-static uint32_t pcm_n;
+static uint32_t pcm_n, last_pcm, last_write;
 
 /* reverse the 8 bits of a byte (used by the S600 bit-order test) */
 /* Send one byte only when the chip's ready line says it has consumed the
@@ -207,26 +208,25 @@ static void wr_cb(void *ctx, uint16_t addr, uint16_t value)
     }
 }
 
-static void dac_cb(void *ctx, uint16_t addr, uint16_t value)
+static void dac_cb(void *ctx, int16_t sample)
 {
     (void)ctx;
-    if (addr == 0x7016u && pcm_n < (uint32_t)(sizeof pcm / sizeof pcm[0]))
-        pcm[pcm_n++] = (int16_t)((int32_t)value - 0x8000);
+    if (pcm_n < (uint32_t)(sizeof pcm / sizeof pcm[0])) {
+        pcm[pcm_n++] = sample;
+        if (last_write != m.dar2_writes) {
+            last_write = m.dar2_writes;
+            last_pcm = pcm_n;
+        }
+    }
 }
 
 static void write_wav(const char *path, uint32_t rate)
 {
     FILE *f = fopen(path, "wb");
-    uint32_t i, n = pcm_n, data = n * 2, riff = 36 + data;
+    uint32_t n = pcm_n;
     uint8_t h[44];
     if (!f) { printf("cannot write %s\n", path); return; }
-    memcpy(h, "RIFF", 4); memcpy(h + 4, &riff, 4); memcpy(h + 8, "WAVE", 4);
-    memcpy(h + 12, "fmt ", 4);
-    i = 16; memcpy(h + 16, &i, 4);
-    h[20] = 1; h[21] = 0; h[22] = 1; h[23] = 0;
-    memcpy(h + 24, &rate, 4); memcpy(h + 28, &rate, 4);
-    h[32] = 2; h[33] = 0; h[34] = 16; h[35] = 0;
-    memcpy(h + 36, "data", 4); memcpy(h + 40, &data, 4);
+    pcm_wav_header(h, rate, n);
     fwrite(h, 1, 44, f);
     if (n) fwrite(pcm, 2, n, f);
     fclose(f);
@@ -273,6 +273,30 @@ static void stats(const char *tag)
            pcm_n ? (double)isqrt64((uint64_t)(sum / pcm_n)) : 0.0);
 }
 
+static int bounded_arg(const char *arg, int radix, int limit)
+{
+    char *end;
+    long n = strtol(arg, &end, radix);
+    if (end == arg || *end || n < 0 || n > limit) {
+        fprintf(stderr, "expected 0..%d, got '%s'\n", limit, arg);
+        return -1;
+    }
+    return (int)n;
+}
+
+static int push_return(uint16_t pc)
+{
+    uint16_t sp = m.cpu.r[0];
+    if (sp < 2 || sp > sizeof m.cpu.ram / sizeof m.cpu.ram[0]) {
+        fprintf(stderr, "invalid stack pointer %04X\n", sp);
+        return 0;
+    }
+    m.cpu.ram[--sp] = pc;
+    m.cpu.ram[--sp] = m.cpu.r[6];
+    m.cpu.r[0] = sp;
+    return 1;
+}
+
 int main(int argc, char **argv)
 {
     static uint8_t rec[1 << 20];
@@ -298,7 +322,7 @@ int main(int argc, char **argv)
     for (i = 0; i < 11; i++)
         m.cpu.vec_area[i] = FW_SYM[VECTOR_TABLE + i - FW_BASE];
     m.cpu.vec_loaded = 1;
-    m.io_trace = dac_cb;
+    m.audio_sink = dac_cb;
     m.cpu.wr_trace = wr_cb;
     m.cpu.wr_trace_ctx = NULL;
     gate_on = 1;
@@ -472,15 +496,8 @@ int main(int argc, char **argv)
             FILE *w = fopen(wav, "wb");
             if (w) {
                 uint32_t rate = 238 * 1000 / 24;      /* 238 samples per 24 ms */
-                uint32_t data = harvest_n * 2, riff = 36 + data, j;
                 uint8_t h[44];
-                memcpy(h, "RIFF", 4); memcpy(h + 4, &riff, 4); memcpy(h + 8, "WAVE", 4);
-                memcpy(h + 12, "fmt ", 4);
-                j = 16; memcpy(h + 16, &j, 4);
-                h[20] = 1; h[21] = 0; h[22] = 1; h[23] = 0;
-                memcpy(h + 24, &rate, 4); memcpy(h + 28, &rate, 4);
-                h[32] = 2; h[33] = 0; h[34] = 16; h[35] = 0;
-                memcpy(h + 36, "data", 4); memcpy(h + 40, &data, 4);
+                pcm_wav_header(h, rate, harvest_n);
                 fwrite(h, 1, 44, w); fwrite(harvest, 2, harvest_n, w); fclose(w);
                 printf("wrote %s: %u samples @ %u Hz (%.2f s)\n", wav,
                        (unsigned)harvest_n, (unsigned)rate,
@@ -564,15 +581,8 @@ int main(int argc, char **argv)
             FILE *w = fopen(wav, "wb");
             if (w) {
                 uint32_t rate = frames ? (uint32_t)((double)harvest_n / frames * 1000.0 / 24.0) : 9917;
-                uint32_t data = harvest_n * 2, riff = 36 + data, j;
                 uint8_t h[44];
-                memcpy(h, "RIFF", 4); memcpy(h + 4, &riff, 4); memcpy(h + 8, "WAVE", 4);
-                memcpy(h + 12, "fmt ", 4);
-                j = 16; memcpy(h + 16, &j, 4);
-                h[20] = 1; h[21] = 0; h[22] = 1; h[23] = 0;
-                memcpy(h + 24, &rate, 4); memcpy(h + 28, &rate, 4);
-                h[32] = 2; h[33] = 0; h[34] = 16; h[35] = 0;
-                memcpy(h + 36, "data", 4); memcpy(h + 40, &data, 4);
+                pcm_wav_header(h, rate, harvest_n);
                 fwrite(h, 1, 44, w); fwrite(harvest, 2, harvest_n, w); fclose(w);
                 printf("wrote %s: %u samples @ %u Hz (%.2f s)\n", wav,
                        (unsigned)harvest_n, (unsigned)rate,
@@ -634,17 +644,13 @@ int main(int argc, char **argv)
         memset(w_hist, 0, sizeof w_hist);
         memset(w_hist_pc_n, 0, sizeof w_hist_pc_n);
         for (next = startn; next < frames; next++) {
-            uint16_t sp, ret = 0x8200;               /* never executed: sentinel */
+            uint16_t ret = 0x8200;               /* never executed: sentinel */
             for (i = 0; i < 18; i++)
                 m.cpu.ram[stage + i] = (uint16_t)strm[next * 18 + i];
             m.cpu.ram[0x04C0] = (uint16_t)stage;
             m.cpu.ram[0x04C8] = (uint16_t)(stage + 18);
             /* manual JSR 0xD225 (push PC then SR, like the CPU's own call) */
-            sp = (uint16_t)(m.cpu.r[0] - 1);
-            m.cpu.ram[sp] = ret;
-            sp = (uint16_t)(sp - 1);
-            m.cpu.ram[sp] = m.cpu.r[6];
-            m.cpu.r[0] = sp;
+            if (!push_return(ret)) return 1;
             /* Call the firmware's own block entry 0xC94B: it records the input
              * position in [0x04C7], dispatches to 0xD225 for codec 4, then
              * stores how many bytes the block consumed.  Calling 0xD225直接
@@ -658,11 +664,7 @@ int main(int argc, char **argv)
             /* then the publish step (0xC035: sets the source [0x04D4] = 0x0657
              * and runs the transfer) - that is what actually emits the frame's
              * samples, so harvest its stores (pc 0xC0C0/0xC0D2). */
-            sp = (uint16_t)(m.cpu.r[0] - 1);
-            m.cpu.ram[sp] = 0x8202u;                 /* sentinel */
-            sp = (uint16_t)(sp - 1);
-            m.cpu.ram[sp] = m.cpu.r[6];
-            m.cpu.r[0] = sp;
+            if (!push_return(0x8202u)) return 1;
             {   /* watch the stack pointer: 0xC035 returns with RETF, but its
                  * flow can also jump through tables, so SP is the reliable
                  * "back home" test (the call itself pushed 2 words). */
@@ -712,15 +714,8 @@ int main(int argc, char **argv)
             FILE *w = fopen(wav, "wb");
             if (w) {
                 uint32_t rate = (uint32_t)(per_frame * 1000.0 / 24.0);  /* 24 ms/frame */
-                uint32_t data = harvest_n * 2, riff = 36 + data, j;
                 uint8_t h[44];
-                memcpy(h, "RIFF", 4); memcpy(h + 4, &riff, 4); memcpy(h + 8, "WAVE", 4);
-                memcpy(h + 12, "fmt ", 4);
-                j = 16; memcpy(h + 16, &j, 4);
-                h[20] = 1; h[21] = 0; h[22] = 1; h[23] = 0;
-                memcpy(h + 24, &rate, 4); memcpy(h + 28, &rate, 4);
-                h[32] = 2; h[33] = 0; h[34] = 16; h[35] = 0;
-                memcpy(h + 36, "data", 4); memcpy(h + 40, &data, 4);
+                pcm_wav_header(h, rate, harvest_n);
                 fwrite(h, 1, 44, w);
                 fwrite(harvest, 2, harvest_n, w);
                 fclose(w);
@@ -1084,7 +1079,10 @@ int main(int argc, char **argv)
         uint32_t n = 24, k, i;
         uint8_t fr[18];
         if (g) fclose(g);
-        if (slen >= 18 + 18 && strm[0] == 0x00) { /* t_f2 is a raw slice */ }
+        if (slen < sizeof fr) {
+            fprintf(stderr, "mode 22 requires a complete 18-byte frame in %s\n", sf);
+            return 1;
+        }
         for (i = 0; i < 18; i++) fr[i] = strm[slen - 18 + i];
         if (variant == 2)
             for (i = 0; i + 1 < 18; i += 2) {
@@ -1429,12 +1427,17 @@ int main(int argc, char **argv)
         const char *sf = argc > 4 ? argv[4] : "build/ks100.vnt";
         FILE *g = fopen(sf, "rb");
         uint32_t slen = g ? (uint32_t)fread(strm, 1, sizeof strm, g) : 0;
-        int lead = argc > 6 ? atoi(argv[6]) : 0;   /* extra leading bytes */
         uint8_t buf[32];
+        int lead = argc > 6 ? bounded_arg(argv[6], 10, sizeof buf - 18) : 0;
         uint32_t i, k;
         int bad = 0;
         if (g) fclose(g);
-        for (i = 0; i < 18; i++) buf[lead + i] = strm[i];
+        if (lead < 0) return 1;
+        if (slen < 18) {
+            fprintf(stderr, "mode 14 requires a complete 18-byte frame in %s\n", sf);
+            return 1;
+        }
+        memcpy(buf + lead, strm, 18);
         for (i = 0; i < (uint32_t)lead; i++) buf[i] = 0x5A;
         printf("mode 14: frame0 =");
         for (i = 0; i < 18; i++) printf(" %02X", strm[i]);
@@ -1480,8 +1483,8 @@ int main(int argc, char **argv)
          * dump the ring bytes in order, so the offset/word packing is exact. */
         uint8_t pl[36];
         uint32_t q, k;
-        int len = argc > 6 ? atoi(argv[6]) : 36;
-        if (len > 36) len = 36;
+        int len = argc > 6 ? bounded_arg(argv[6], 10, sizeof pl) : 36;
+        if (len < 0) return 1;
         for (q = 0; q < 36; q++) pl[q] = (uint8_t)(0x10 + q);   /* 10..33 */
         printf("mode 13: sending %d bytes:", len);
         for (q = 0; q < (uint32_t)len; q++) printf(" %02X", pl[q]);
@@ -1504,11 +1507,17 @@ int main(int argc, char **argv)
          * stream the frames, then point the decoder at the data. */
         static uint8_t strm[1 << 20];
         const char *sf = argc > 4 ? argv[4] : "build/ks100.vnt";
-        uint32_t base = argc > 6 ? (uint32_t)strtol(argv[6], 0, 0) : 0x00A0;
+        int base = argc > 6 ? bounded_arg(argv[6], 0,
+                sizeof m.cpu.ram / sizeof m.cpu.ram[0] - 18) : 0x00A0;
+        if (base < 0) return 1;
         FILE *g = fopen(sf, "rb");
         uint32_t slen = g ? (uint32_t)fread(strm, 1, sizeof strm, g) : 0;
         uint32_t frames = slen / 18, k;
         if (g) fclose(g);
+        if (!frames) {
+            fprintf(stderr, "mode 12 requires a complete 18-byte frame in %s\n", sf);
+            return 1;
+        }
         printf("mode 12: %u frames, base=%04X\n", (unsigned)frames, base);
         for (k = 0; k < frames; k++) {
             uint32_t j;
@@ -1578,6 +1587,11 @@ int main(int argc, char **argv)
         uint32_t slen = g ? (uint32_t)fread(strm, 1, sizeof strm, g) : 0;
         uint32_t frames = slen / 18, k, i;
         if (g) fclose(g);
+        /* Packed words must fit entirely in the firmware ring [6, 0x011E). */
+        if (!frames || frames > (0x011Eu - 6) / 9 || slen % 18) {
+            fprintf(stderr, "mode 10 requires 1..31 complete frames, use streaming for longer inputs\n");
+            return 1;
+        }
         printf("mode 10: %s -> %u frames, ring at RAM[6]\n", sf, (unsigned)frames);
         for (k = 0; k < frames; k++)
             for (i = 0; i < 9; i++)
@@ -1843,6 +1857,9 @@ int main(int argc, char **argv)
             n3_run_steps(&link, 4096);
             budget += 4096;
         }
+        /* Exclude the drain wait after the last latched firmware write.
+         * Equal-valued writes and holds between frames remain in the WAV. */
+        pcm_n = last_pcm;
         printf("decoded %u samples (%u instructions since boot)\n",
                (unsigned)pcm_n, (unsigned)link.steps);
     }

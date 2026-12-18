@@ -6,6 +6,7 @@
  *   mode       : 0 = 0x33 + 15B blocks (STREAM_CMD2), 1 = 0x22 packets
  */
 #include <stdio.h>
+#include "pcm_wav.h"
 #include <stdlib.h>
 #include <string.h>
 #include "spce061a.h"
@@ -265,24 +266,24 @@ static void wr_cb(void *ctx, uint16_t addr, uint16_t value)
 
 static uint32_t ramp_n = 0;     /* DAC ramp length in samples (0 = off) */
 
-static void dac_cb(void *ctx, uint16_t addr, uint16_t value)
+static void dac_cb(void *ctx, int16_t sample)
 {
     (void)ctx;
     /* DAC ramp (the official SACM contract: Ramp-Up at play, Ramp-Dn at stop).
      * ramp_n==0 disables it.  Applied to the sample we record/hand out. */
     if (ramp_n && pcm_n < ramp_n) {
-        int32_t d = (int32_t)value - 0x8000;
+        int32_t d = sample;
         d = (int32_t)((int64_t)d * (int64_t)pcm_n / (int64_t)ramp_n);
-        value = (uint16_t)(d + 0x8000);
+        sample = (int16_t)d;
     }
-    if (addr == 0x7016u && pcm_n < (uint32_t)(sizeof pcm / sizeof pcm[0])) {
-        pcm[pcm_n++] = (int16_t)((int32_t)value - 0x8000);
+    if (pcm_n < (uint32_t)(sizeof pcm / sizeof pcm[0])) {
+        pcm[pcm_n++] = sample;
         if (dac_hist_n < 4000) {
-            int32_t d = (int32_t)value - 0x8000;
+            int32_t d = sample;
             if (d > 30000 || d < -30000) {
                 int r;
                 dac_hist[dac_hist_n][0] = m.cpu.r[7];
-                dac_hist[dac_hist_n][1] = value;
+                dac_hist[dac_hist_n][1] = (uint16_t)(sample + 0x8000);
                 dac_hist[dac_hist_n][2] = m.cpu.ram[0x076F];   /* phase */
                 dac_hist[dac_hist_n][3] = m.cpu.ram[0x0785];   /* ring index */
                 for (r = 0; r < 8; r++)
@@ -319,16 +320,10 @@ static void dac_cb(void *ctx, uint16_t addr, uint16_t value)
 static void write_wav_buf(const char *path, uint32_t rate, const int16_t *buf, uint32_t n0)
 {
     FILE *f = fopen(path, "wb");
-    uint32_t i, n = n0, data = n * 2, riff = 36 + data;
+    uint32_t n = n0;
     uint8_t h[44];
     if (!f) { printf("cannot write %s\n", path); return; }
-    memcpy(h, "RIFF", 4); memcpy(h + 4, &riff, 4); memcpy(h + 8, "WAVE", 4);
-    memcpy(h + 12, "fmt ", 4);
-    i = 16; memcpy(h + 16, &i, 4);
-    h[20] = 1; h[21] = 0; h[22] = 1; h[23] = 0;
-    memcpy(h + 24, &rate, 4); memcpy(h + 28, &rate, 4);
-    h[32] = 2; h[33] = 0; h[34] = 16; h[35] = 0;
-    memcpy(h + 36, "data", 4); memcpy(h + 40, &data, 4);
+    pcm_wav_header(h, rate, n);
     fwrite(h, 1, 44, f);
     if (n) fwrite(buf, 2, n, f);
     fclose(f);
@@ -371,10 +366,13 @@ int main(int argc, char **argv)
     uint32_t blk = argc > 14 ? (uint32_t)strtoul(argv[14], 0, 0) : 15;
     int clr12 = argc > 15 ? atoi(argv[15]) : 0;       /* force [0x0000] bit12 = 0 */
     fm0 = argc > 16 ? atoi(argv[16]) : 0;             /* force fir_mov = 0 after every insn */
-    if (argc > 18) link.tick_div = (uint32_t)strtoul(argv[18], 0, 0);
     uint32_t len, i, pos, k;
     FILE *f;
 
+    if (!blk || blk > 255 || (!use22 && blk != 15)) {
+        fprintf(stderr, "0x33 requires 15 bytes, 0x22 accepts blocks of 1..255 bytes\n");
+        return 1;
+    }
     f = fopen(in, "rb");
     if (!f) { printf("cannot open %s\n", in); return 1; }
     len = (uint32_t)fread(strm, 1, sizeof strm, f);
@@ -387,7 +385,7 @@ int main(int argc, char **argv)
     for (i = 0; i < 11; i++)
         m.cpu.vec_area[i] = firmware_061[VECTOR_TABLE + i - FW_BASE];
     m.cpu.vec_loaded = 1;
-    m.io_trace = dac_cb;
+    m.audio_sink = dac_cb;
     m.cpu.wr_trace = wr_cb;
     m.cpu.wr_trace_ctx = NULL;
     m.cpu.trace = tr_cb;
@@ -397,7 +395,8 @@ int main(int argc, char **argv)
     m.cpu.r[0] = 0x07FF;
     m.cpu.r[7] = RESET_ENTRY;
     n3_init(&link, &m, 40);
-    /* audio pacing: instructions between TimerA FIQ fires (default 1538) */
+    if (argc > 18) link.tick_div = (uint32_t)strtoul(argv[18], 0, 0);
+    /* Zero uses natural Timer A. Nonzero overrides the period during playback. */
     if (argc > 5) link.fire_every = (uint32_t)strtoul(argv[5], 0, 0);
     /* instructions the host burns per byte while pushing the link (BIOS $FB1C
      * polls the UART status, so the real 6502 is far slower than gap=40) */
@@ -414,7 +413,8 @@ int main(int argc, char **argv)
         rsnap = (uint16_t (*)[6])calloc(rsnap_max, sizeof(*rsnap));
         if (rsnap) { rsnap_on = 1; printf("  [snap] logging %u ring appends\n", rsnap_max); }
     }
-    printf("pacing: %u instructions per DAC sample\n", (unsigned)link.fire_every);
+    if (link.fire_every) printf("pacing: %u instructions per DAC sample\n", (unsigned)link.fire_every);
+    else printf("pacing: firmware Timer A\n");
 
     for (i = 0; i < 4000000u && m.cpu.r[7] != HS_LOOP; i++) {
         spce_poll_irq(&m); unsp_step(&m.cpu); spce_tick(&m, 1);
@@ -428,8 +428,8 @@ int main(int argc, char **argv)
         n3_volume(&link, argc > 20 ? atoi(argv[20]) : 8);   /* test the DAC limiter */
         printf("  [vol] 0001: %04X -> %04X\n", v0, m.cpu.ram[0x0001]);
     }
-    printf("  [vol] level=%d  0A98(max)=%04X  04C9=%04X\n",
-           argc > 20 ? atoi(argv[20]) : 8, m.cpu.ram[0x0A98], m.cpu.ram[0x04C9]);
+    printf("  [vol] level=%d  gain[1]=%04X  04C9=%04X\n",
+           argc > 20 ? atoi(argv[20]) : 8, m.cpu.ram[1], m.cpu.ram[0x04C9]);
     /* 2026-09-24: the 0x44 command never reaches 0xC562, so the DAC volume
      * register [0x0001] stays at 0x8000 (unity) and every loud frame rails.
      * argv[21] forces it to a sane level (same fix as the S600 probe). */
@@ -535,11 +535,14 @@ int main(int argc, char **argv)
              * Verified: RAM ends up as 02F1 0000 0008 74DE for t_zero3. */
             if (codec != 0x40) hlen = 8;
             if (data_start >= 0) hlen = (uint32_t)data_start;
+            if (hlen > len || hlen > 255) {
+                fprintf(stderr, "invalid header size %u for %u bytes\n", hlen, len);
+                return 1;
+            }
             for (k = 0; k < 400 && n3_busy(&link); k++) n3_run_steps(&link, 64);
             n3_stream1(&link, (uint16_t)hlen, strm);
             for (k = 0; k < 400; k++) n3_run_steps(&link, 64);
             pos = hlen;
-            if (data_start >= 0) pos = (uint32_t)data_start;
             printf("sent 0x22 %u header: ", hlen);
             for (i = 0; i < hlen; i++) printf("%02x ", strm[i]);
             printf("\n");
@@ -552,8 +555,12 @@ int main(int argc, char **argv)
                 printf("  [align] RAM 011E..0129:");
                 for (i = 0; i < 12; i++) printf(" %04X", m.cpu.ram[0x011E + i]);
                 printf("\n  [align] RAM @04C0:");
-                for (i = 0; i < 12; i++) printf(" %04X", m.cpu.ram[(uint16_t)(p + i)]);
-                printf("\n  [align] want header words: %02X%02X %02X%02X %02X%02X %02X%02X\n",
+                if (p <= sizeof m.cpu.ram / sizeof m.cpu.ram[0] - 12) {
+                    for (i = 0; i < 12; i++) printf(" %04X", m.cpu.ram[p + i]);
+                } else {
+                    printf(" outside RAM");
+                }
+                if (len >= 8) printf("\n  [align] want header words: %02X%02X %02X%02X %02X%02X %02X%02X\n",
                        strm[1], strm[0], strm[3], strm[2], strm[5], strm[4],
                        strm[7], strm[6]);
             }
@@ -652,11 +659,11 @@ int main(int argc, char **argv)
         /* the FIQ stops on its own once the firmware has played the last
          * buffer out, so stop as soon as the DAC has been quiet for a while
          * instead of burning the whole instruction budget */
-        uint32_t quiet = 0, seen = pcm_n;
+        uint32_t quiet = 0, seen = m.dar2_writes;
         while (budget < 400000000u && pcm_n < 400000u && quiet < 2000000u) {
             n3_run_steps(&link, 4096);
             budget += 4096;
-            if (pcm_n == seen) quiet += 4096; else { seen = pcm_n; quiet = 0; }
+            if (m.dar2_writes == seen) quiet += 4096; else { seen = m.dar2_writes; quiet = 0; }
         }
     printf("decoded %u samples (%u instructions since boot)\n",
                (unsigned)pcm_n, (unsigned)link.steps);

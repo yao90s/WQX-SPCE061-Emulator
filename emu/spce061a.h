@@ -27,6 +27,8 @@ typedef struct {
     uint16_t timer_b_data, timer_b_ctrl, timer_b_count;
     uint32_t timer_frac;            /* fractional TimerA tick accumulator */
     uint32_t timer_frac_b;          /* fractional TimerB tick accumulator */
+    uint32_t timer_a_step, timer_b_step;
+    uint32_t timer_clock_select, timer_clock_fosc, timer_clock_div;
     /* 1 kHz timebase (P_INT_Ctrl bit4 = IRQ4_1KHZ).  Real silicon derives it
      * from Fosc; the model never generated it because no host had needed it
      * until the NC3000's SACM_MS01 tempo counter showed up.  Off by default so
@@ -40,7 +42,11 @@ typedef struct {
     uint32_t watchdog_reload;
 
     /* --- ADC / DAC ------------------------------------------------------ */
-    uint16_t dac1, dac2, dac_ctrl, adc_ctrl, adc_mux, adc_value;
+    uint16_t dar1, dar2;             /* CPU-visible data buffers, bits 15..6 */
+    uint16_t dac1, dac2;             /* output latches */
+    uint16_t dac_ctrl, adc_ctrl, adc_mux, adc_value;
+    uint32_t dar2_writes;           /* firmware activity excludes held samples */
+    uint8_t  dar2_valid;             /* new speaker data since DAC shutdown */
 
     /* --- UART ----------------------------------------------------------- */
     uint16_t uart_cmd1, uart_cmd2, uart_baud_lo, uart_baud_hi;
@@ -54,6 +60,9 @@ typedef struct {
     int16_t  audio[SPCE_AUDIO_RING];
     volatile uint32_t audio_head, audio_tail;   /* head = producer */
     volatile uint32_t audio_overruns;
+    /* Optional replacement for the ring. Signed DAC2 PCM after latching. */
+    void (*audio_sink)(void *ctx, int16_t sample);
+    void *audio_sink_ctx;
 
     /* --- host hooks ----------------------------------------------------- */
     void (*uart_tx)(void *ctx, uint8_t byte);   /* debug console output */
@@ -81,6 +90,8 @@ void spce_init(spce_t *m, const uint16_t *rom, uint16_t rom_base, uint32_t rom_e
 
 /* Advance peripheral time (call after each executed instruction). */
 void spce_tick(spce_t *m, uint32_t cycles);
+/* Advance other clocks while a host supplies Timer A edges explicitly. */
+void spce_tick_external_a(spce_t *m, uint32_t cycles);
 
 /* Audio-clock pacing: raise the TimerA FIQ once (one output sample period).
  * Use this instead of spce_tick() when the host cannot emulate the chip's full
@@ -100,7 +111,12 @@ void spce_uart_rx(spce_t *m, uint8_t byte);
 
 /* Level-driven interrupt check (UART _IRQ7).  Call once per emulated
  * instruction from the host's inner loop. */
-void spce_poll_irq(spce_t *m);
+static inline void spce_poll_irq(spce_t *m)
+{
+    if (m->uart_rx_head != m->uart_rx_tail &&
+        (m->uart_cmd1 & 0x0080u) && m->cpu.enable_irq)
+        unsp_interrupt(&m->cpu, 3 + 7);
+}
 
 /* Drive the external level of input pins (host -> chip).  Bits whose direction
  * is "output" are ignored; use these for buttons, handshake/flow-control lines

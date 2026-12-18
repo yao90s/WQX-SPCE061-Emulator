@@ -8,6 +8,7 @@
  * usage: nc3000_conformance [file.a16] [out.wav]
  */
 #include <stdio.h>
+#include "pcm_wav.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -66,26 +67,20 @@ static void check(const char *what, int ok, const char *detail)
     if (ok) pass_cnt++; else fail_cnt++;
 }
 
-static void dac_cb(void *ctx, uint16_t addr, uint16_t value)
+static void dac_cb(void *ctx, int16_t sample)
 {
     (void)ctx;
-    if (addr == 0x7016u && pcm_n < (uint32_t)(sizeof pcm / sizeof pcm[0]))
-        pcm[pcm_n++] = (int16_t)((int32_t)value - 0x8000);
+    if (pcm_n < (uint32_t)(sizeof pcm / sizeof pcm[0]))
+        pcm[pcm_n++] = sample;
 }
 
 static void write_wav(const char *path, uint32_t rate)
 {
     FILE *f = fopen(path, "wb");
-    uint32_t i, n = pcm_n, data = n * 2, riff = 36 + data;
+    uint32_t n = pcm_n;
     uint8_t h[44];
     if (!f) { printf("cannot write %s\n", path); return; }
-    memcpy(h, "RIFF", 4); memcpy(h + 4, &riff, 4); memcpy(h + 8, "WAVE", 4);
-    memcpy(h + 12, "fmt ", 4);
-    i = 16; memcpy(h + 16, &i, 4);
-    h[20] = 1; h[21] = 0; h[22] = 1; h[23] = 0;
-    memcpy(h + 24, &rate, 4); memcpy(h + 28, &rate, 4);
-    h[32] = 2; h[33] = 0; h[34] = 16; h[35] = 0;
-    memcpy(h + 36, "data", 4); memcpy(h + 40, &data, 4);
+    pcm_wav_header(h, rate, n);
     fwrite(h, 1, 44, f);
     if (n) fwrite(pcm, 2, n, f);
     fclose(f);
@@ -122,7 +117,7 @@ int main(int argc, char **argv)
     for (i = 0; i < 11; i++)
         m.cpu.vec_area[i] = firmware_061[VECTOR_TABLE + i - FW_BASE];
     m.cpu.vec_loaded = 1;
-    m.io_trace = dac_cb;
+    m.audio_sink = dac_cb;
     m.cpu.r[0] = 0x07FF;
     m.cpu.r[7] = RESET_ENTRY;
     n3_init(&link, &m, 40);
@@ -283,7 +278,13 @@ int main(int argc, char **argv)
         char buf[128];
         snprintf(buf, sizeof buf, "%u samples, %u bytes fed, %u instructions",
                  (unsigned)pcm_n, (unsigned)file_pos, (unsigned)link.steps);
-        check("A1600 stream decoded", pcm_n > 1000, buf);
+        uint32_t transitions = 0, unaligned = 0;
+        for (uint32_t j = 0; j < pcm_n; j++) {
+            if (pcm[j] & 63) unaligned++;
+            if (j && pcm[j] != pcm[j - 1]) transitions++;
+        }
+        check("A1600 stream decoded", pcm_n > 1000 && file_pos == file_len, buf);
+        check("DAC2: changing audio, low six bits clear", transitions > 100 && !unaligned, "");
     }
     write_wav(wav, 31958);
 

@@ -162,6 +162,8 @@ class SPCE061A:
             0x700C: lambda a: self.timer_b_count,
             0x7010: lambda a: self.int_ctrl,
             0x7014: lambda a: self.adc_value,
+            0x7016: lambda a: self.dar2,
+            0x7017: lambda a: self.dar1,
             0x7022: lambda a: self._uart_cmd2_read(),
             0x7023: lambda a: self._uart_data_read(),
             0x702B: lambda a: self.adc_mux,
@@ -190,14 +192,14 @@ class SPCE061A:
             0x7013: lambda a, v: self._system_clock(v),
             0x7014: lambda a, v: setattr(self, 'adc_value', v & MASK),
             0x7015: lambda a, v: setattr(self, 'adc_ctrl', v & MASK),
-            0x7016: lambda a, v: self._dac(v),
-            0x7017: lambda a, v: self._dac(v),
+            0x7016: self._dac,
+            0x7017: self._dac,
             0x7021: lambda a, v: setattr(self, 'uart_cmd1', v & MASK),
             0x7022: lambda a, v: setattr(self, 'uart_cmd2', v & MASK),
             0x7023: lambda a, v: self._uart_data_write(v),
             0x7024: lambda a, v: self._set_baud_lo(v),
             0x7025: lambda a, v: self._set_baud_hi(v),
-            0x702A: lambda a, v: setattr(self, 'dac_ctrl', v & MASK),
+            0x702A: lambda a, v: self._dac_control(v),
             0x702B: lambda a, v: setattr(self, 'adc_mux', v & MASK),
             0x702D: lambda a, v: setattr(self, 'int_mask', v & MASK),
         })
@@ -222,6 +224,8 @@ class SPCE061A:
         self.timer_frac = self.timer_frac_b = 0
         self.cpu_div = 1
         self.system_clock = self.watchdog_reload = 0
+        self.dar1 = self.dar2 = 0
+        self.dar2_valid = False
         self.dac1 = self.dac2 = self.dac_ctrl = 0
         self.adc_ctrl = self.adc_mux = self.adc_value = 0
         self.uart_cmd1 = self.uart_cmd2 = 0
@@ -286,6 +290,11 @@ class SPCE061A:
         return (((num << 20) * div) // fosc) >> 4
 
     def tick(self, cycles: int) -> None:
+        for _ in range(cycles):
+            self._tick_cycle()
+
+    def _tick_cycle(self) -> None:
+        edge_a = 0
         div = self.cpu_div or 1
         if (self.timer_a_ctrl & 7) != 6:
             step = self._src_step(SRC_A[self.timer_a_ctrl & 7], div)
@@ -293,13 +302,15 @@ class SPCE061A:
                 b = self._src_step(SRC_B[(self.timer_a_ctrl >> 3) & 7], div)
                 if b and b < step:
                     step = b
-            self.timer_frac += cycles * step
+            self.timer_frac += step
             ticks = self.timer_frac >> 16
             self.timer_frac &= 0xFFFF
             if ticks:
                 period = 0x10000 - (self.timer_a_count & MASK)
                 if ticks >= period:
                     self.timer_a_count = (self.timer_a_data + (ticks - period)) & MASK
+                    edge_a = 1
+                    self._latch(1)
                     self.int_flags |= INT_FIQ_TMA | INT_IRQ1_TMA
                     if self.int_ctrl & INT_FIQ_TMA:
                         self.cpu.take_interrupt(1)
@@ -309,13 +320,14 @@ class SPCE061A:
                     self.timer_a_count = (self.timer_a_count + ticks) & MASK
         if (self.timer_b_ctrl & 7) != 6:
             step = self._src_step(SRC_C[self.timer_b_ctrl & 7], div)
-            self.timer_frac_b += cycles * step
+            self.timer_frac_b += step
             ticks = self.timer_frac_b >> 16
             self.timer_frac_b &= 0xFFFF
             if ticks:
                 period = 0x10000 - (self.timer_b_count & MASK)
                 if ticks >= period:
                     self.timer_b_count = (self.timer_b_data + (ticks - period)) & MASK
+                    self._latch(2, edge_a)
                     self.int_flags |= INT_IRQ2_TMB | INT_FIQ_TMB
                     if self.int_ctrl & INT_IRQ2_TMB:
                         self.cpu.take_interrupt(3 + 2)
@@ -325,6 +337,7 @@ class SPCE061A:
     def fire_audio(self) -> None:
         """Host-paced audio clock: re-arm TimerA and raise its FIQ once."""
         self.timer_a_count = self.timer_a_data
+        self._latch(1)
         self.int_flags |= INT_FIQ_TMA
         self.cpu.take_interrupt(1)
 
@@ -341,15 +354,46 @@ class SPCE061A:
         self.int_flags &= ~(value & MASK)
 
     # ----------------------------------------------------------------- DAC
-    def _dac(self, value: int) -> None:
-        value &= MASK
-        self.dac2 = value
-        self.dac1 = value
+    def _dac_control(self, value: int) -> None:
+        self.dac_ctrl = value & MASK
+        if value & 2:
+            self.dar2_valid = False
+            return
+        if not value & 0x180:
+            self.dac1 = self.dar1
+        if not value & 0x60:
+            self.dac2 = self.dar2
+
+    def _dac(self, addr: int, value: int) -> None:
         self.dac_writes += 1
-        if len(self.audio) < AUDIO_RING:
-            self.audio.append(value - 0x8000)
+        if addr == 0x7017:
+            self.dar1 = value & 0xffc0
+            if not self.dac_ctrl & 0x182:
+                self.dac1 = self.dar1
         else:
+            self.dar2 = value & 0xffc0
+            self.dar2_valid = True
+            if not self.dac_ctrl & 0x62:
+                self._output_dac2()
+
+    def _latch(self, timer: int, prior: int = 0) -> None:
+        if self.dac_ctrl & 2:
+            return
+        mode1 = (self.dac_ctrl >> 7) & 3
+        mode2 = (self.dac_ctrl >> 5) & 3
+        if mode1 & timer and not mode1 & prior:
+            self.dac1 = self.dar1
+        if mode2 & timer and not mode2 & prior:
+            self._output_dac2()
+
+    def _output_dac2(self) -> None:
+        self.dac2 = self.dar2
+        if not self.dar2_valid:
+            return
+        if len(self.audio) >= AUDIO_RING:
             self.audio_dropped += 1
+            self.audio.pop(0)
+        self.audio.append(self.dac2 - 0x8000)
 
     # ---------------------------------------------------------------- UART
     def _uart_cmd2_read(self) -> int:

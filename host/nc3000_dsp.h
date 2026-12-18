@@ -14,7 +14,7 @@
  *   end              0xAA 0x02 (no ack)     $FA83
  *   end   with ack   0xAA 0x03 -> 0xAA 0x00 $FA98
  *   start decoder    0x99 <param>           $FAE3   (bank0B: $9AC1)
- *   volume           0x44 <0..max>          $FAEE   (max = RAM 0x0A98)
+ *   volume           0x44 <0..15>           $FAEE   (283D table at C6B2)
  *   speed            0x55 <table[i]>        $FB01   (table 06 09 0C 0F 12)
  *   stream block     0x33 + 15 bytes        $FC7D   (STREAM_CMD2)
  *   stream packet    0x22 + len + payload   $FCB6   (STREAM_CMD1)
@@ -43,7 +43,7 @@ typedef struct {
     uint32_t gap;               /* emulated instructions between bytes */
     uint32_t steps;             /* total emulated instructions run */
 
-    /* audio pacing (same policy as the proven streaming host) */
+    /* fire_every = 0 uses natural Timer A. A positive value overrides it during playback. */
     uint32_t fire_every, fire_count, fires_held;
     /* 1 = never hold the audio FIQ when the decode buffer looks drained.
      * The hold was tuned for A1600; for S200 the refill itself is driven by
@@ -54,11 +54,7 @@ typedef struct {
      * firmware's own TimerA programming. */
     uint32_t tick_div;
 
-    /* 1 = the *host* drives the DAC clock (spce_timer_fire_audio) instead of
-     * audio_pace() counting instructions.  Needed by the NC3000 emulator: the
-     * firmware's UART polling hands the 061 far more instructions than its
-     * 4.8:1 crystal ratio, which would otherwise make the audio run fast and
-     * turn speech into noise.  Standalone tools leave this 0. */
+    /* Disable the optional instruction-based override, keeping spce_tick. */
     uint32_t audio_off;
 
     /* diagnostics */

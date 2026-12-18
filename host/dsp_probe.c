@@ -87,7 +87,7 @@ int main(void)
         pc_hist[k & 15] = m.cpu.r[7];
         printf("  +%6u  pc=%04X  rx=%u  0x8200=%04X 0x8204=%04X\n",
                (unsigned)((k + 1) * 20000), m.cpu.r[7], n,
-               m.cpu.ram[0x8200], m.cpu.ram[0x8204]);
+               unsp_read(&m.cpu, 0x8200), unsp_read(&m.cpu, 0x8204));
         if (n >= 6) break;
     }
     printf("  [BB0B] 收到 %u 字节:", n);

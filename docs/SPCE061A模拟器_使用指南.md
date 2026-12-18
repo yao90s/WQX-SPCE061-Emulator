@@ -16,8 +16,8 @@
 | A1600 流式语音（`.a16`） | 端到端与官方参照逐样本相关 **1.0000** |
 | S200 教材（`.vnt` 一般品质 / 官方 `.s20`） | 直驱通路与官方 `S200.exe` 参照包络相关 **0.9911** |
 | S600 单词/教材（`celp_data` 18 字节帧、`.vnt` 高品质） | 用户实听确认"声音正常了，完美" |
-| MS01 音乐 | 模拟器跑**真机 061 固件**（`061.dat` 或 NAND 的 `升级061.bin`），按主控时序喂原机 `/midi/音乐N.mid`；引擎自己合成（整曲 28.21 s 等结果与旧 SDK 方案逐样本一致） |
-| **主控 ↔ DSP 的字节协议** | 与 NC3000 主控固件逐条对齐，22 项一致性自检全过 |
+| MS01 音乐 | 模拟器跑**真机 061 固件**（`061.dat` 或 NAND 的 `升级061.bin`），按主控时序喂原机 `/midi/音乐N.mid`；引擎自己合成（283D 固件的第一首歌约 28.22 秒） |
+| **主控 ↔ DSP 的字节协议** | 与 NC3000 主控固件逐条对齐，23 项一致性自检全过 |
 
 **不能**：不模拟 flash 编程、不做录音通路（`0x80..0x85`）、PWM/ADC 只有骨架、
 EXT1 外部时钟未建模、TTS 合成音库没接通。
@@ -72,11 +72,11 @@ emu\main_linux_ms01.c host\firmware_061_nand.c                    # MS01 音乐�
 $tcc = "C:\Users\YYGSM\Documents\work\WQX_NC3K_SYS\toolchain\tcc\tcc.exe"
 cd spce061a
 
-# 1) 主控协议一致性自检（22 项）+ 音频回归  ← 建议先跑这个
+# 1) 主控协议一致性自检（23 项）+ 音频回归  ← 建议先跑这个
 & $tcc -O2 -I emu -o build\nc3000_conformance.exe host\nc3000_dsp.c `
        host\nc3000_conformance.c emu\spce061a.c emu\unsp.c emu\firmware_061.c
 .\build\nc3000_conformance.exe testdata\t09_a.a16 build\conf.wav
-# 实测输出：22 passed, 0 failed; ... wrote build\conf.wav: 73042 samples @ 31958 Hz
+# 实测输出：23 passed, 0 failed; ... wrote build\conf.wav: 78167 samples @ 31958 Hz
 
 # 2) 整机模拟器：跑固件 + 用主控同样的流协议放 A1600
 & $tcc -O2 -I emu -o build\fwstream.exe emu\main_linux_fwstream.c `
@@ -231,8 +231,8 @@ int a1600_pull(int16_t **out) {
 | 项 | 做法 |
 |---|---|
 | 取样本 | `spce_audio_avail()` / `spce_audio_get()`（4,096 样本环形缓冲，溢出计数 `audio_overruns`） |
-| 或直接挂钩 | `spce_t.io_trace` 里监听 `0x7016`（P_DAC2，音频 FIQ 写的就是它；A1600 路径） |
-| 数值约定 | DAC 是无符号、`0x8000` 为中点；环里存的是**已减中点**的 `int16` |
+| 回调输出 | `spce_t.audio_sink` 接收锁存后的 DAC2 单声道 PCM，设置后不再写音频环。`io_trace` 用于诊断原始写入 |
+| 数值约定 | DAC 保留高 10 位，减去 `0x8000` 后按 `int16_t` 输出 |
 | 采样率 | `spce_dac_sample_rate(&dsp)`：由固件写的 `P_TimerA_Data` 推出 `Fosc/2/(0x10000-preload)` |
 | 实测速率 | A1600/S200 路径 31,958 Hz；S600 单词（速度档 2）36,790 Hz；S600 教材 36,790 Hz |
 | 语速 | `n3_speed(idx)`，`idx=0..4` → 表 `{0x06,0x09,0x0C,0x0F,0x12}`；**项目标准档 = 2**（芯片默认 0x0C） |
@@ -260,17 +260,11 @@ int a1600_pull(int16_t **out) {
 
 ## 7. 性能与移植
 
-* **不要让 `spce_tick()` 按满速晶振跑音频**：`emu\spce061a.h` 提供了
-  `spce_timer_fire_audio()` —— 由宿主"每个输出样本调一次"，把音频时钟和解释器速度解耦。
-  默认节拍 `fire_every = 1538`（≈ 49.152 MHz/31,958 Hz 的指令预算）。
-* `nc3000_link_t.tick_div` 可以整体放慢外设时钟；`no_hold` 控制"数据用完时是否继续给音频节拍"。
-* 本机 TCC -O2 实测：A1600 端到端 4,578 字节输入 → 73,042 样本，运行时间与音频时长同量级
-  （可实时）；探针跑一帧 S600 只需要几十万条指令。
-* STM32F407VGT6（Keil）工程原来在 `Documents\Codex\2026-09-21\ce\work\*`（几个
-  `vf_*/vg_*/vt_*` 副本里各有一份 `test_061`），**2026-09-28 随早期工作区清理掉了**：
-  那份移植没有继续，仓库里只留了 `emu\main_stm32*.c`（裸机入口）作为参考
-  （两个 Target：整机模拟器 / A1600 播放器，文件清单相同、靠宏区分）。
-  Linux 端有 `emu\main_linux*.c`；另有一份同语义的 Python 解释器 `emu\unspemu.py`（慢，只适合查指令）。
+* 默认 `fire_every = 0`，使用固件配置的 Timer A。显式指定手动节拍时，播放期间会暂停自然 Timer A 计时，避免重复锁存。
+* 使用外部音频时钟时，每个 Timer A 边沿调用一次 `spce_timer_fire_audio()`。需要同时推进 Timer B 时，可调用 `spce_tick_external_a()`。
+* `tick_div` 控制外设时钟步进频率。`no_hold` 只控制手动节拍的缓冲区等待策略。
+* 仓库保留了 `emu/main_stm32*.c` 中的整机和 A1600 裸机入口。原 Keil 工程已清理，移植时需要自己的 HAL 工程。`emu/spce_i2s.h` 按输出帧分配 CPU 预算，主机端测试见 `test/i2s.c`。
+* `emu/main_linux*.c` 提供命令行入口。Python 解释器 `emu/unspemu.py` 和外设模型 `emu/unsp061.py` 可用于逐条检查指令和外设时序。
 
 ---
 
@@ -278,7 +272,7 @@ int a1600_pull(int16_t **out) {
 
 ```powershell
 cd spce061a
-# 1) 编译并运行一致性自检 —— 期望 "22 passed, 0 failed"，并写出 conf.wav
+# 1) 编译并运行一致性自检 —— 期望 "23 passed, 0 failed"，并写出 conf.wav
 #    （命令见 §3 第 1 条）
 # 2) 解一个 S200 教材，检查 RMS/峰值不是 0，也不是持续满量程
 ..\tools\vnt2wav.ps1 "..\info\视听教材\...\一般品质\*.vnt" ..\out\check_s200.wav

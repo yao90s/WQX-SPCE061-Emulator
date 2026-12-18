@@ -10,6 +10,7 @@
  *   build\s200_kern.exe <file> <out.wav> [stream_off] [calls]
  */
 #include <stdio.h>
+#include "pcm_wav.h"
 #include <stdlib.h>
 #include <string.h>
 #include "spce061a.h"
@@ -64,16 +65,10 @@ static void window_pull(void)
 static void write_wav(const char *path, uint32_t rate)
 {
     FILE *f = fopen(path, "wb");
-    uint32_t i, n = pcm_n, data = n * 2, riff = 36 + data;
+    uint32_t n = pcm_n;
     uint8_t h[44];
     if (!f) { printf("cannot write %s\n", path); return; }
-    memcpy(h, "RIFF", 4); memcpy(h + 4, &riff, 4); memcpy(h + 8, "WAVE", 4);
-    memcpy(h + 12, "fmt ", 4);
-    i = 16; memcpy(h + 16, &i, 4);
-    h[20] = 1; h[21] = 0; h[22] = 1; h[23] = 0;
-    memcpy(h + 24, &rate, 4); memcpy(h + 28, &rate, 4);
-    h[32] = 2; h[33] = 0; h[34] = 16; h[35] = 0;
-    memcpy(h + 36, "data", 4); memcpy(h + 40, &data, 4);
+    pcm_wav_header(h, rate, n);
     fwrite(h, 1, 44, f);
     if (n) fwrite(pcm, 2, n, f);
     fclose(f);

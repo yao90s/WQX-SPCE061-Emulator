@@ -42,11 +42,11 @@ static const uint16_t watch_pc[] = {
 };
 static uint32_t watch_hits[sizeof watch_pc / sizeof watch_pc[0]];
 
-static void dac_cb(void *ctx, uint16_t addr, uint16_t value)
+static void dac_cb(void *ctx, int16_t sample)
 {
     (void)ctx;
-    if (addr == 0x7016u && pcm_n < (uint32_t)(sizeof pcm / sizeof pcm[0]))
-        pcm[pcm_n++] = (int16_t)((int32_t)value - 0x8000);
+    if (pcm_n < (uint32_t)(sizeof pcm / sizeof pcm[0]))
+        pcm[pcm_n++] = sample;
 }
 
 static int wait_ram(nc3000_link_t *l, uint16_t addr, uint16_t want, uint32_t budget)
@@ -124,7 +124,7 @@ int main(int argc, char **argv)
     spce_init(&m, firmware_061, FW_BASE, FW_END);
     for (i = 0; i < 11; i++) m.cpu.vec_area[i] = firmware_061[VECTOR_TABLE + i - FW_BASE];
     m.cpu.vec_loaded = 1;
-    m.io_trace = dac_cb;
+    m.audio_sink = dac_cb;
     m.cpu.r[0] = 0x07FF;
     m.cpu.r[7] = RESET_ENTRY;
     n3_init(&link, &m, 40);

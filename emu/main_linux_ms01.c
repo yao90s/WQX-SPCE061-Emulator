@@ -45,6 +45,7 @@
  *            -maxm <M instr> -diag -pctrace <file>
  */
 #include <stdio.h>
+#include "pcm_wav.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
@@ -71,7 +72,7 @@ static spce_t m;
 static nc3000_link_t link;
 static int16_t *pcm;
 static uint32_t pcm_n, pcm_cap;
-static uint32_t last_sample_budget, budget;
+static uint32_t last_sample_budget, budget, last_write, last_pcm;
 
 /* ------------------------------------------------------------ diagnostics */
 static int diag;
@@ -115,15 +116,17 @@ static void tr_cb(void *ctx, uint16_t pc, uint16_t op)
 }
 
 /* ------------------------------------------------------------- audio tap */
-static void dac_cb(void *ctx, uint16_t addr, uint16_t value)
+static void dac_cb(void *ctx, int16_t sample)
 {
     (void)ctx;
-    /* io_trace fires for *every* peripheral write; MS01 audio is DAC2.
-     * The on-chip DAC is unsigned with 0x8000 = mid scale. */
-    if (addr != 0x7016u) return;
     if (pcm_n < pcm_cap) {
-        pcm[pcm_n++] = (int16_t)((int32_t)value - 0x8000);
-        last_sample_budget = budget;
+        pcm[pcm_n++] = sample;
+        /* A timer can keep emitting the final code after the song ends. */
+        if (last_write != m.dar2_writes) {
+            last_write = m.dar2_writes;
+            last_sample_budget = budget;
+            last_pcm = pcm_n;
+        }
     }
 }
 
@@ -139,16 +142,10 @@ static uint32_t isqrt64(uint64_t n)
 static void write_wav(const char *path, uint32_t rate)
 {
     FILE *f = fopen(path, "wb");
-    uint32_t i, n = pcm_n, data = n * 2, riff = 36 + data;
+    uint32_t n = pcm_n;
     uint8_t h[44];
     if (!f) { printf("cannot write %s\n", path); return; }
-    memcpy(h, "RIFF", 4); memcpy(h + 4, &riff, 4); memcpy(h + 8, "WAVE", 4);
-    memcpy(h + 12, "fmt ", 4);
-    i = 16; memcpy(h + 16, &i, 4);
-    h[20] = 1; h[21] = 0; h[22] = 1; h[23] = 0;
-    memcpy(h + 24, &rate, 4); memcpy(h + 28, &rate, 4);
-    h[32] = 2; h[33] = 0; h[34] = 16; h[35] = 0;
-    memcpy(h + 36, "data", 4); memcpy(h + 40, &data, 4);
+    pcm_wav_header(h, rate, n);
     fwrite(h, 1, 44, f);
     if (n) fwrite(pcm, 2, n, f);
     fclose(f);
@@ -239,6 +236,7 @@ int main(int argc, char **argv)
     uint32_t len, max_steps, pos = 0, sent = 0;
     int vol = 8, spd = 2, pad = 1, tail_sent = 0, i;
     int use_nand = 0;
+    const uint16_t *fw = firmware_061;
     uint32_t maxm = 0;                    /* -maxm override, in millions */
     double seconds = 0.0;
 
@@ -257,6 +255,11 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "-maxm") && i + 1 < argc)
             maxm = (uint32_t)strtoul(argv[++i], 0, 0);
     }
+    if (vol < 0 || vol > 15 || spd < 0 || spd > 4 ||
+        !(seconds >= 0 && seconds <= UINT32_MAX / INSN_PER_SEC) || maxm > 4294) {
+        usage(argv[0]);
+        return 1;
+    }
     len = load_score(scorepath, pad);
     if (!len) return 1;
 
@@ -267,6 +270,7 @@ int main(int argc, char **argv)
     if (maxm) max_steps = maxm * 1000000u;
 
     pcm_cap = 1u << 22;                       /* 4 M samples ~ 66 s @63833 */
+    if (seconds > 0 && seconds * 63833 < pcm_cap) pcm_cap = (uint32_t)(seconds * 63833);
     pcm = (int16_t *)malloc(pcm_cap * sizeof(int16_t));
     if (!pcm) { printf("out of memory\n"); return 1; }
     if (pc_trace_path) {
@@ -274,13 +278,19 @@ int main(int argc, char **argv)
         pc_trace = (uint16_t *)malloc(pc_trace_cap * sizeof(uint16_t));
     }
 
-    spce_init(&m, use_nand ? firmware_061_nand : firmware_061, FW_BASE, FW_END);
-    for (i = 0; i < 11; i++) m.cpu.vec_area[i] = (use_nand ? firmware_061_nand
-                                                          : firmware_061)
-                                                 [VECTOR_TABLE + i - FW_BASE];
+    if (use_nand) {
+#ifdef MS01_061_ONLY
+        fprintf(stderr, "rebuild with firmware_061_nand.c for -fw nand\n");
+        return 1;
+#else
+        fw = firmware_061_nand;
+#endif
+    }
+    spce_init(&m, fw, FW_BASE, FW_END);
+    for (i = 0; i < 11; i++) m.cpu.vec_area[i] = fw[VECTOR_TABLE + i - FW_BASE];
     m.cpu.vec_loaded = 1;
     for (i = 0; i < 11; i++) vec_addr[i] = m.cpu.vec_area[i];
-    m.io_trace = dac_cb;
+    m.audio_sink = dac_cb;
     m.cpu.trace = tr_cb;
     m.cpu.wr_trace = wr_cb;
     m.cpu.ld_sets_flags = 1;                  /* MAME semantics - the MS01
@@ -325,8 +335,8 @@ int main(int argc, char **argv)
         uint32_t k;
         n3_run_steps(&link, 64);
         budget += 64;
-        if (pcm_n && budget - last_sample_budget > IDLE_INSN) {
-            printf("[end] no new samples for %u instructions - song finished\n",
+        if (pos == len && pcm_n && budget - last_sample_budget > IDLE_INSN) {
+            printf("[end] no new DAC2 writes for %u instructions - song finished\n",
                    (unsigned)(budget - last_sample_budget));
             break;
         }
@@ -351,6 +361,9 @@ int main(int argc, char **argv)
     }
 
     /* stop the way the NC3000 does, then report */
+    /* Drop only the end detector's wait, preserving holds inside the song. */
+    if (pos == len && budget - last_sample_budget > IDLE_INSN) pcm_n = last_pcm;
+    m.audio_sink = NULL;
     n3_stop_ack(&link);
     n3_sleep(&link);
     {

@@ -14,6 +14,7 @@
  *               1: END_CMD only after the whole file is sent
  */
 #include <stdio.h>
+#include "pcm_wav.h"
 #include <stdlib.h>
 #include <string.h>
 #include "spce061a.h"
@@ -36,9 +37,9 @@ static uint32_t pkts_sent, tx_phase, payload_sent;
 static uint32_t block_pkts = 40;      /* 40 x 14 B = 560 B = 280 words */
 static uint32_t pkt_mode = 1;        /* 0 = 0x33 + 15B, 1 = 0x22 + 14B */
 static uint32_t pkt_len = 14;
-static uint32_t fire_every = 1538;   /* emulated instructions per audio FIQ */
+static uint32_t fire_every = 0;   /* emulated instructions per audio FIQ */
 static uint32_t fire_count; static int fiq_trace_left, fiq_traced; static uint16_t last_04ce = 0xFFFF, last_status; static uint32_t status_trace; static uint8_t hist_tx[8];
-static uint32_t fiq_hits, dac_writes, out_bytes, fiq_entries, fires_held; static int was_in_fiq;
+static uint32_t fiq_hits, out_bytes, fiq_entries, fires_held; static int was_in_fiq;
 static uint32_t win_stride, dump_left, frames_seen, ram_dumped; static int dump_frames;
 static const char *dump_ram_path;              /* print the 0x04CC..0x04D6 window state */
 static uint32_t min_sp = 0x7FF, max_sp;
@@ -53,30 +54,20 @@ static void tx(uint8_t b)
     spce_uart_rx(&m, b);
 }
 
-/* P_DAC1 = 0x7017 (16-bit, unsigned, mid-scale 0x8000) */
-static void io_trace_cb(void *ctx, uint16_t addr, uint16_t value)
+static void dac_cb(void *ctx, int16_t sample)
 {
     (void)ctx;
-    if (addr == 0x7016u) {   /* P_DAC2 is the channel the audio FIQ drives */
-        dac_writes++;
-        if (pcm_n < (uint32_t)(sizeof pcm / sizeof pcm[0]))
-            pcm[pcm_n++] = (int16_t)((int32_t)value - 0x8000);
-    }
+    if (pcm_n < (uint32_t)(sizeof pcm / sizeof pcm[0]))
+        pcm[pcm_n++] = sample;
 }
 
 static void write_wav(const char *path, uint32_t rate)
 {
     FILE *f = fopen(path, "wb");
-    uint32_t i, n = pcm_n, data = n * 2, riff = 36 + data;
+    uint32_t n = pcm_n;
     uint8_t h[44];
     if (!f) { printf("cannot write %s\n", path); return; }
-    memcpy(h, "RIFF", 4); memcpy(h + 4, &riff, 4); memcpy(h + 8, "WAVE", 4);
-    memcpy(h + 12, "fmt ", 4);
-    i = 16; memcpy(h + 16, &i, 4);
-    h[20] = 1; h[21] = 0; h[22] = 1; h[23] = 0;      /* PCM, mono */
-    memcpy(h + 24, &rate, 4); memcpy(h + 28, &rate, 4);
-    h[32] = 2; h[33] = 0; h[34] = 16; h[35] = 0;
-    memcpy(h + 36, "data", 4); memcpy(h + 40, &data, 4);
+    pcm_wav_header(h, rate, n);
     fwrite(h, 1, 44, f);
     if (n) fwrite(pcm, 2, n, f);
     fclose(f);
@@ -125,7 +116,7 @@ int main(int argc, char **argv)
     for (i = 0; i < 11; i++)
         m.cpu.vec_area[i] = firmware_061[VECTOR_TABLE + i - FW_BASE];
     m.cpu.vec_loaded = 1;
-    m.io_trace = io_trace_cb;
+    m.audio_sink = dac_cb;
     m.cpu.r[0] = 0x07FF;
     m.cpu.r[7] = RESET_ENTRY;
 
@@ -133,7 +124,11 @@ int main(int argc, char **argv)
         uint16_t pc = m.cpu.r[7];
         spce_poll_irq(&m);
         unsp_step(&m.cpu);
-        spce_tick(&m, 1);
+        int manual = fire_every && (m.cpu.ram[0] & 0x1000u);
+        if (manual)
+            spce_tick_external_a(&m, 1);
+        else
+            spce_tick(&m, 1);
         if (m.cpu.r[0] < min_sp) min_sp = m.cpu.r[0];
         if (m.cpu.r[0] > max_sp) max_sp = m.cpu.r[0];
 
@@ -165,12 +160,9 @@ int main(int argc, char **argv)
             fiq_trace_left--;
         }
 
-        /* Audio clock: the host plays the part of the chip's TimerA divider and
-         * raises the FIQ once per output sample.  Letting spce_tick() derive it
-         * from the (very high) crystal is both slow and needlessly sensitive to
-         * the timer model; the sample *content* is identical either way. */
-        if (fire_every && (m.cpu.ram[0x0000] & 0x1000u) &&
-            ++fire_count >= fire_every) {
+        /* Optional diagnostic clock replaces natural Timer A while active. */
+        if (!manual) fire_count = 0;
+        else if (++fire_count >= fire_every) {
             /* Do not let the audio FIQ walk past the end of the output half it
              * is playing: the handler consumes exactly one ring word per four
              * interrupts and recognises the end of a half by an exact address
@@ -320,7 +312,7 @@ int main(int argc, char **argv)
                    (unsigned)step, (unsigned)file_pos, (unsigned)file_len,
                    m.cpu.ram[0x04C0], m.cpu.ram[0x04C8], m.cpu.ram[0x0727],
                    m.cpu.ram[0x0728], m.cpu.ram[0x0729], m.cpu.ram[0x0000],
-                   (unsigned)fiq_hits, (unsigned)dac_writes, m.int_ctrl,
+                   (unsigned)fiq_hits, (unsigned)pcm_n, m.int_ctrl,
                    m.int_flags, m.cpu.enable_fiq, m.cpu.enable_irq,
                    m.cpu.int_depth, m.cpu.fiq_depth, m.cpu.irq_depth, m.fosc, m.cpu_div, m.timer_a_count, m.timer_frac, fiq_entries);
         }
@@ -345,11 +337,11 @@ int main(int argc, char **argv)
 
     rate = spce_dac_sample_rate(&m);
     if (!rate) rate = 8000;
-    printf("done: steps=%u pos=%u/%u blocks=%u fiq=%u(fe=%u) dac_writes=%u "
+    printf("done: steps=%u pos=%u/%u blocks=%u fiq=%u(fe=%u) pcm_n=%u "
            "sp=[%04X..%04X]\n",
            (unsigned)step, (unsigned)file_pos, (unsigned)file_len,
            (unsigned)blocks, (unsigned)fiq_hits, (unsigned)fiq_entries,
-           (unsigned)dac_writes, min_sp, max_sp);
+           (unsigned)pcm_n, min_sp, max_sp);
     printf("final: 04C0=%04X 04C8=%04X 04CE=%04X 0000=%04X timerA=%04X/%04X\n",
            m.cpu.ram[0x04C0], m.cpu.ram[0x04C8], m.cpu.ram[0x04CE],
            m.cpu.ram[0x0000], m.timer_a_data, m.timer_a_ctrl);
