@@ -1,7 +1,7 @@
-"""Disassemble the SPCE061A firmware image (spce061a/rom/061.dat).
+"""Disassemble the SPCE061A firmware image (rom/061.dat).
 
 The image maps at 0x8200, so file_offset = (addr - 0x8200) * 2.
-Decoding is done by spce061a/emu/unspcore.py (a Python port of MAME's
+Decoding is done by emu/unspcore.py (a Python port of MAME's
 unSP disassembler), so semantics match the emulator we already trust.
 
 Usage:
@@ -15,13 +15,13 @@ import struct
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                "..", "spce061a", "emu"))
+                                "..", "emu"))
 
 import unspcore  # noqa: E402
 
 ROM_BASE = 0x8200
 DEFAULT_ROM = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                           "..", "spce061a", "rom", "061.dat")
+                           "..", "rom", "061.dat")
 
 # Hardware registers.  Names/addresses taken from the vendor's own header
 # (SPCE061A SDK: Example\A1600\[5] A1600_ASM\SPCE061A.h) - the previous table
@@ -52,9 +52,9 @@ IO = {
 SCALARS = {
     0x0000: "g_status_flags (bit7 = stream started)",
     0x0001: "g_volume",
-    0x04C2: "g_filter_out",
-    0x04C3: "g_ring_slot_bytes",
-    0x04C4: "g_ring_size",
+    0x04C2: "PCM write pointer",
+    0x04C3: "stream length in words (low)",
+    0x04C4: "stream length in words (high)",
     0x04CE: "g_codec_index",
     0x06E8: "g_rec_u4",
     0x0713: "g_init_state (0x14 after codec4 init)",
@@ -86,11 +86,11 @@ class Image:
 def comment(text, addr):
     """Annotate a line: [0x7012] style operands and branch targets."""
     for reg, name in IO.items():
-        if ("0x%04X" % reg) in text:
+        if ("[0x%04X]" % reg) in text:
             return "  ; " + name
     scalar = None
     for reg, name in SCALARS.items():
-        if ("0x%04X" % reg) in text:
+        if ("[0x%04X]" % reg) in text:
             scalar = name
             break
     if scalar:
@@ -137,7 +137,10 @@ def follow(img, start, limit=4000):
             order.append(addr)
             if dec.kind in ("call", "jmp", "branch") and isinstance(dec.target, int):
                 todo.append(dec.target)
-            if dec.kind in ("ret", "jmp") or dec.bad:
+            if op == 0x9F0F:  # pc = imm16 (near jump)
+                todo.append(nxt)
+                break
+            if dec.kind in ("ret", "jmp") or dec.bad or dec.text.startswith(("pc =", "pc +=", "pc -=")):
                 break
             addr = addr + dec.length
     return seen, order
